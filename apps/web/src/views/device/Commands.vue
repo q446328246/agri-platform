@@ -226,6 +226,7 @@
 
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue'
+import { useRoute } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { controlApi, type ControlAuthorization } from '@/api'
 import { useUserStore } from '@/stores'
@@ -263,6 +264,10 @@ const query = reactive<{
   page: 1,
   size: 20
 })
+
+const route = useRoute()
+const initialDeviceId = typeof route.query.deviceId === 'string' ? route.query.deviceId : ''
+query.deviceId = initialDeviceId
 
 // 后端 /control/device/* 需要 device:control，无权限就不显示操作列，避免点开后必然 403
 const userStore = useUserStore()

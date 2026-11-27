@@ -124,6 +124,12 @@ const routes: RouteRecordRaw[] = [
             meta: { title: '控制指令', permission: 'device:read' }
           },
           {
+            path: 'detail/:id',
+            name: 'DeviceDetail',
+            component: () => import('@/views/device/Detail.vue'),
+            meta: { title: '设备详情', hidden: true, permission: 'device:read' }
+          },
+          {
             path: 'tractor',
             name: 'DeviceTractor',
             component: () => import('@/views/device/Tractor.vue'),

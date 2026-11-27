@@ -74,21 +74,6 @@
         />
       </div>
     </div>
-    <el-dialog v-model="detailVisible" title="设备详情" width="520px">
-      <el-descriptions v-if="selectedDevice" :column="1" border>
-        <el-descriptions-item label="设备编号">{{ selectedDevice.deviceNo }}</el-descriptions-item>
-        <el-descriptions-item label="名称">{{ selectedDevice.name }}</el-descriptions-item>
-        <el-descriptions-item label="类型">{{ deviceTypeLabel(selectedDevice.type) }}</el-descriptions-item>
-        <el-descriptions-item label="状态">{{ getDeviceStatusText(selectedDevice.status) }}</el-descriptions-item>
-        <el-descriptions-item label="所属地块">{{ selectedDevice.plotCode || '-' }}</el-descriptions-item>
-        <el-descriptions-item label="接入方式">{{ protocolLabel(selectedDevice.protocol) }}</el-descriptions-item>
-        <el-descriptions-item v-if="selectedDevice.binding" label="现场接入">
-          {{ bindingSummary(selectedDevice.binding) }}
-        </el-descriptions-item>
-        <el-descriptions-item label="最后在线">{{ formatDateTime(selectedDevice.lastSeenAt) }}</el-descriptions-item>
-      </el-descriptions>
-    </el-dialog>
-
     <el-dialog v-model="createVisible" title="添加设备" width="560px">
       <el-form ref="createFormRef" :model="createForm" :rules="createRules" label-width="90px">
         <el-form-item label="设备名称" prop="name">
@@ -427,9 +412,9 @@
 
 <script setup lang="ts">
 import { ref, reactive, computed, watch, onMounted } from 'vue'
-import { useRoute } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox, type FormInstance, type FormRules, type UploadFile } from 'element-plus'
-import type { DeviceConnectionParameter, DeviceFieldAccess, DeviceModbusBinding, DeviceProtocolOption, DeviceQuery } from '@/types'
+import type { DeviceConnectionParameter, DeviceFieldAccess, DeviceProtocolOption, DeviceQuery } from '@/types'
 import { formatDateTime, getControlStatusText, getControlTypeText, getDeviceStatusText, getDeviceStatusType } from '@/utils'
 import { deviceStatusOptions, deviceTypeLabel, deviceTypeOptions } from '@/utils/device'
 import { controlApi, iotApi, plotApi, type IrrigationPlan } from '@/api'
@@ -437,10 +422,9 @@ import { useUserStore } from '@/stores'
 
 const loading = ref(false)
 const route = useRoute()
+const router = useRouter()
 const tableData = ref<any[]>([])
 const total = ref(0)
-const detailVisible = ref(false)
-const selectedDevice = ref<any | null>(null)
 
 const userStore = useUserStore()
 // 后端 POST /api/v1/devices 走 device:control，只有该权限才显示入口，避免点开后必然 403
@@ -529,7 +513,9 @@ function handleReset() {
   fetchList()
 }
 
-function showDetail(row: any) { selectedDevice.value = row; detailVisible.value = true }
+function showDetail(row: any) {
+  void router.push({ name: 'DeviceDetail', params: { id: row.id } })
+}
 
 async function refreshDevice(row: any) {
   try { const latest = await iotApi.getDevice(row.id); const index = tableData.value.findIndex((item) => item.id === row.id); if (index >= 0) tableData.value[index] = toRow(latest); ElMessage.success('设备状态已刷新') } catch (error) { console.error('设备刷新失败', error) }
@@ -735,17 +721,6 @@ function connectionRules(
     }]
   }
   return rules
-}
-
-function protocolLabel(protocol?: string) {
-  if (!protocol) return '—'
-  return fieldAccess.value?.protocols.find((item) => item.value === protocol)?.label ?? protocol
-}
-
-/** 详情里的现场接入一行：地址、端口、单元标识与剖面名，缺一即说明台账没配全 */
-function bindingSummary(binding: DeviceModbusBinding) {
-  const profile = fieldAccess.value?.profiles.find((item) => item.key === binding.profile)
-  return `${binding.host}:${binding.port} · 单元标识 ${binding.unitId} · 剖面 ${profile?.label ?? binding.profile}`
 }
 
 /* ---------------- 台账配置 ---------------- */

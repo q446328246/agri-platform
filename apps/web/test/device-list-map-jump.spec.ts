@@ -23,7 +23,7 @@ function mountDeviceList(query: Record<string, string>) {
   vi.spyOn(iotApi, "getFieldAccess").mockResolvedValue({ protocols: [], defaultProtocol: "HTTP", profiles: [], defaults: { port: 0, unitId: 0, timeoutMs: 0 } } as any);
   vi.spyOn(plotApi, "getList").mockResolvedValue({ items: [], total: 0 } as any);
   const view = mountView(new URL("../src/views/device/List.vue", import.meta.url), {
-    "vue-router": { useRoute: () => ({ query, params: {} }) },
+    "vue-router": { useRoute: () => ({ query, params: {} }), useRouter: () => ({ push: vi.fn() }) },
     "element-plus": { ElMessage: { success: vi.fn(), warning: vi.fn(), error: vi.fn(), info: vi.fn() }, ElMessageBox: { confirm: vi.fn().mockResolvedValue(true) } },
     "@/api": { iotApi, plotApi, controlApi },
     "@/stores": { useUserStore: () => ({ hasPermission: () => false, permissions: [] }) },

@@ -53,7 +53,7 @@ function command(seed: CommandSeed = {}) {
   };
 }
 
-function mountCommands(options: { hasPermission?: boolean; items?: unknown[]; confirm?: () => Promise<unknown> } = {}) {
+function mountCommands(options: { hasPermission?: boolean; items?: unknown[]; confirm?: () => Promise<unknown>; query?: Record<string, unknown> } = {}) {
   vi.stubGlobal("HTMLElement", class {});
   const apiUrl = new URL("../src/api/index.ts", import.meta.url);
   const { controlApi } = evaluateTs(readFileSync(apiUrl, "utf8"), apiUrl.pathname, {
@@ -72,6 +72,7 @@ function mountCommands(options: { hasPermission?: boolean; items?: unknown[]; co
   const confirm = vi.fn().mockImplementation(options.confirm ?? (() => Promise.resolve(true)));
   const message = { success: vi.fn(), warning: vi.fn(), error: vi.fn(), info: vi.fn() };
   const view = mountView(new URL("../src/views/device/Commands.vue", import.meta.url), {
+    "vue-router": { useRoute: () => ({ query: options.query ?? {} }) },
     "element-plus": { ElMessage: message, ElMessageBox: { confirm } },
     "@/api": { controlApi },
     "@/stores": { useUserStore: () => ({ hasPermission: () => options.hasPermission ?? true }) },
@@ -82,6 +83,13 @@ function mountCommands(options: { hasPermission?: boolean; items?: unknown[]; co
 }
 
 describe("控制指令台账页", () => {
+  it("从设备详情进入时按路由设备筛选", async () => {
+    const { state, getCommands } = mountCommands({ query: { deviceId: "DEV-IRR-01" } });
+    await flushView();
+    expect(state.query.deviceId).toBe("DEV-IRR-01");
+    expect(getCommands).toHaveBeenCalledWith({ deviceId: "DEV-IRR-01", page: 1, size: 20 });
+  });
+
   it("挂载即以默认分页拉取，条件留空不上送", async () => {
     const { state, getCommands } = mountCommands();
     await flushView();

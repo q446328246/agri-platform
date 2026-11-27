@@ -53,6 +53,7 @@ const LEDGER = {
 function mountDeviceList() {
   vi.stubGlobal("HTMLVideoElement", class {});
   vi.stubGlobal("HTMLElement", class {});
+  const push = vi.fn();
   const apiUrl = new URL("../src/api/index.ts", import.meta.url);
   const { iotApi, plotApi, controlApi } = evaluateTs(readFileSync(apiUrl, "utf8"), apiUrl.pathname, {
     "@/utils/request": { get: vi.fn(), post: vi.fn(), put: vi.fn(), del: vi.fn() },
@@ -63,7 +64,7 @@ function mountDeviceList() {
   vi.spyOn(iotApi, "getDevices").mockResolvedValue({ items: [{ ...LEDGER }], total: 1 } as any);
   vi.spyOn(plotApi, "getBounds").mockResolvedValue([] as any);
   const view = mountView(new URL("../src/views/device/List.vue", import.meta.url), {
-    "vue-router": { useRoute: () => ({ query: {}, params: {} }) },
+    "vue-router": { useRoute: () => ({ query: {}, params: {} }), useRouter: () => ({ push }) },
     "element-plus": { ElMessage: { success: vi.fn(), warning: vi.fn(), error: vi.fn(), info: vi.fn() }, ElMessageBox: { confirm: vi.fn().mockResolvedValue(true) } },
     "@/api": { iotApi, plotApi, controlApi },
     "@/stores": { useUserStore: () => ({ hasPermission: () => true, permissions: [] }) },
@@ -72,7 +73,7 @@ function mountDeviceList() {
     "@/types": types,
   });
   cleanups.push(view.unmount);
-  return { ...view, getFieldAccess, updateDevice };
+  return { ...view, getFieldAccess, updateDevice, push };
 }
 
 /**
@@ -83,6 +84,15 @@ function mountDeviceList() {
 function passValidation(state: any) {
   state.configFormRef = { validate: async () => true, clearValidate: () => {} };
 }
+
+describe("设备台账入口", () => {
+  it("台账详情入口进入独立设备详情页", async () => {
+    const { state, push } = mountDeviceList()
+    await flushView()
+    state.showDetail({ ...LEDGER })
+    expect(push).toHaveBeenCalledWith({ name: "DeviceDetail", params: { id: "d1" } })
+  })
+})
 
 describe("设备配置弹窗按服务端现场接入目录渲染并收发绑定", () => {
   it("进页面先取目录，协议与剖面选项都来自目录而非前端清单", async () => {
