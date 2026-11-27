@@ -1,7 +1,7 @@
 <template>
   <div class="page-container">
     <el-row :gutter="20">
-      <el-col :span="6" v-for="item in monitorData" :key="item.name">
+      <el-col :span="6" v-for="item in monitorData" :key="item.metric">
         <div class="monitor-card">
           <div class="monitor-label">{{ item.name }}</div>
           <div class="monitor-value">{{ item.value }} <span class="unit">{{ item.unit }}</span></div>
@@ -14,12 +14,12 @@
 
     <div class="card-container mt-20">
       <div class="flex-between mb-16">
-        <h4>历史趋势</h4>
+        <h4>历史趋势（最近 24 小时）</h4>
         <div class="history-controls">
           <el-select v-model="selectedMetric" style="width: 150px" @change="reloadHistory">
             <el-option v-for="metric in metricOptions" :key="metric.value" :label="metric.label" :value="metric.value" />
           </el-select>
-          <el-select v-model="selectedDeviceId" placeholder="选择设备" style="width: 240px" @change="reloadHistory">
+          <el-select v-model="selectedDeviceId" placeholder="选择设备" style="width: 240px" @change="switchDevice">
             <el-option v-for="device in devices" :key="device.id" :label="device.name || device.id" :value="device.id" />
           </el-select>
         </div>
@@ -77,27 +77,39 @@ import type { TelemetryHistoryPoint, TelemetryQualityFlag, TelemetryQualityLog }
 
 use([CanvasRenderer, LineChart, TooltipComponent, LegendComponent, GridComponent])
 
-const metricOptions = [
-  { label: '土壤湿度 (%)', value: 'soilMoisture' },
-  { label: '土壤EC (μS/cm)', value: 'soilEc' },
-  { label: '土壤pH值', value: 'soilPh' },
-  { label: '空气温度 (°C)', value: 'airTemperature' },
-  { label: '空气湿度 (%)', value: 'airHumidity' },
-  { label: '风速 (m/s)', value: 'windSpeed' },
-]
-const metricLabels = new Map(metricOptions.map((item) => [item.value, item.label]))
-
-const monitorData = ref<Array<{ name: string; value: string | number; unit: string; status: string }>>([
-  { name: '空气温度', value: '-', unit: '°C', status: 'normal' },
-  { name: '空气湿度', value: '-', unit: '%', status: 'normal' },
-  { name: '土壤湿度', value: '-', unit: '%', status: 'normal' },
-  { name: '土壤pH值', value: '-', unit: '', status: 'normal' },
-  { name: '土壤EC', value: '-', unit: 'μS/cm', status: 'normal' },
-  { name: '光照强度', value: '-', unit: 'lux', status: 'normal' },
-  { name: 'CO₂浓度', value: '-', unit: 'ppm', status: 'normal' },
-  { name: '风速', value: '-', unit: 'm/s', status: 'normal' },
-  { name: '降雨量', value: '-', unit: 'mm', status: 'normal' }
+const metricLabels = new Map([
+  ['water_meter', '累计用水量'],
+  ['flowRate', '瞬时流量'],
+  ['outletPressure', '出口压力'],
+  ['motorCurrent', '电机电流'],
+  ['voltage', '电压'],
+  ['motorTemperature', '电机温度'],
+  ['vibration', '振动'],
+  ['pumpSpeed', '泵速'],
+  ['airTemperature', '空气温度'],
+  ['airHumidity', '空气湿度'],
+  ['soilMoisture', '土壤湿度'],
+  ['soilPh', '土壤pH值'],
+  ['soilEc', '土壤EC'],
+  ['lightIntensity', '光照强度'],
+  ['co2Concentration', 'CO₂浓度'],
+  ['windSpeed', '风速'],
+  ['rainfall', '降雨量'],
 ])
+
+interface TelemetryReading {
+  metric: string
+  value: number
+  unit: string
+  recordedAt: string
+  qualityFlags?: string[]
+}
+
+const monitorData = ref<Array<{ metric: string; name: string; value: string | number; unit: string; status: string }>>([])
+const metricOptions = computed(() => monitorData.value.map((item) => ({
+  value: item.metric,
+  label: `${item.name}${item.unit ? ` (${item.unit})` : ''}`,
+})))
 
 const devices = ref<Array<{ id: string; name?: string }>>([])
 const selectedDeviceId = ref('')
@@ -118,25 +130,44 @@ const chartOption = computed(() => ({
 
 async function updateLatest() {
   try {
-    const readings = await telemetryApi.getLatest(selectedDeviceId.value || undefined)
-    const values = new Map(readings.map((reading: { metric: string; value: number }) => [reading.metric, reading.value]))
-    // 最新值接口已剔除可疑读数；若后端仍回传标记则防御性标异常
-    const flagged = new Set(readings.filter((reading: { qualityFlags?: string[] }) => (reading.qualityFlags ?? []).length > 0).map((reading: { metric: string }) => reading.metric))
-    const metricMap = ['airTemperature', 'airHumidity', 'soilMoisture', 'soilPh', 'soilEc', 'lightIntensity', 'co2Concentration', 'windSpeed', 'rainfall']
-    metricMap.forEach((metric, index) => {
-      const value = values.get(metric)
-      if (value !== undefined) monitorData.value[index]!.value = value
-      monitorData.value[index]!.status = flagged.has(metric) ? 'abnormal' : 'normal'
-    })
+    const readings = await telemetryApi.getLatest(selectedDeviceId.value || undefined) as TelemetryReading[]
+    const flagged = new Set(readings.filter((reading) => (reading.qualityFlags ?? []).length > 0).map((reading) => reading.metric))
+    const latestByMetric = new Map<string, TelemetryReading>()
+    for (const reading of readings) {
+      const previous = latestByMetric.get(reading.metric)
+      if (!previous || reading.recordedAt >= previous.recordedAt) latestByMetric.set(reading.metric, reading)
+    }
+    monitorData.value = [...latestByMetric.values()].map((reading) => ({
+      metric: reading.metric,
+      name: metricLabels.get(reading.metric) ?? reading.metric,
+      value: reading.value,
+      unit: reading.unit,
+      status: flagged.has(reading.metric) ? 'abnormal' : 'normal',
+    }))
   } catch {
     // 最新读数失败不影响历史曲线
   }
 }
 
+function ensureMetricSelected() {
+  if (!metricOptions.value.some((option) => option.value === selectedMetric.value)) {
+    selectedMetric.value = metricOptions.value[0]?.value ?? ''
+  }
+}
+
 /** 按设备与指标加载历史读数序列（时间升序），供趋势图直接绑定 */
 async function loadHistory() {
+  if (!selectedMetric.value) {
+    historyTimes.value = []
+    historyValues.value = []
+    historyLoaded.value = false
+    return
+  }
   try {
-    const points = await telemetryApi.getHistorySeries(selectedDeviceId.value, selectedMetric.value)
+    const points = await telemetryApi.getHistorySeries(selectedDeviceId.value, selectedMetric.value, {
+      from: new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString(),
+      size: 2000,
+    })
     // 直接切 ISO 字符串会拿到 UTC 时分秒，与页面其它时间差 8 小时；跨天序列还必须带日期，否则轴标签看着像乱序
     const first = points[0]
     const last = points[points.length - 1]
@@ -155,6 +186,14 @@ async function reloadHistory() {
   await loadHistory()
   if (!historyLoaded.value) ElMessage.info('所选设备暂无该指标历史读数')
   await loadQualityLogs()
+}
+
+async function switchDevice() {
+  historyLoaded.value = false
+  monitorData.value = []
+  await updateLatest()
+  ensureMetricSelected()
+  await reloadHistory()
 }
 
 // —— 质量异常日志（迁移 049）：可疑读数留痕，随设备切换重查 ——
@@ -192,8 +231,9 @@ async function loadMonitor() {
     if (!selectedDeviceId.value) {
       selectedDeviceId.value = devices.value.find((device) => device.id === 'device-soil-003')?.id ?? devices.value[0]?.id ?? ''
     }
-    await loadHistory()
     await updateLatest()
+    ensureMetricSelected()
+    await loadHistory()
     await loadQualityLogs()
     timer = window.setInterval(() => void updateLatest(), 3000)
   } catch {
