@@ -6,7 +6,7 @@ import { isDeepStrictEqual } from "node:util";
 import { isJobCommandType, type ApiResponse, type PageResult } from "@agri/contracts";
 import type { PrismaClientLike, Tx } from "@agri/db";
 import type { OutboxService } from "@agri/mq";
-import { authorizeRequest } from "@agri/shared";
+import { authorizeRequest, isDeviceCallbackAuthorized } from "@agri/shared";
 
 import { buildFinishedEvent, DEFAULT_FERTILIZER_DENSITY_KG_PER_L } from "./command-finished.js";
 import { buildIrrigationPlan, executionPlanOf, validateCommandParameters } from "./command-spec.js";
@@ -80,12 +80,23 @@ function trace(req: IncomingMessage): string {
   return req.headers["x-request-id"]?.toString() || randomUUID();
 }
 
+/** 非空设备回调凭证无效时按认证错误响应，不能退回到请求头自报租户。 */
+class DeviceCallbackAuthorizationError extends Error {
+  readonly status = 401;
+
+  constructor() {
+    super("设备回调凭证无效");
+  }
+}
+
 /**
  * 指令台账按租户隔离。
  * 租户只认网关透传的可信身份头（客户端自报的 x-tenant-id 已在网关丢弃），请求体里的
- * tenantId 一律忽略；设备回调没有会话身份，落到进程配置的 TENANT_ID——一套部署对一个现场。
+ * tenantId 一律忽略；空设备回调头按未提供处理，非空无效凭证返回 401。
  */
 function tenantOf(req: IncomingMessage): string {
+  const deviceToken = req.headers["x-device-token"]?.toString();
+  if (deviceToken && !isDeviceCallbackAuthorized(deviceToken)) throw new DeviceCallbackAuthorizationError();
   return req.headers["x-tenant-id"]?.toString().trim() || process.env.TENANT_ID?.trim() || DEFAULT_TENANT;
 }
 
@@ -700,6 +711,10 @@ export function createControlHttpServer(
 
       send(res, 404, null, traceId, "接口不存在");
     } catch (error) {
+      if (error instanceof DeviceCallbackAuthorizationError) {
+        send(res, error.status, null, traceId, error.message);
+        return;
+      }
       send(res, 400, null, traceId, error instanceof Error ? error.message : "请求处理失败");
     }
   });

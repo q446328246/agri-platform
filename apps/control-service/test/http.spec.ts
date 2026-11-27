@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Server } from "node:http";
 import { createControlHttpServer } from "../src/http.js";
 import { InMemoryControlCommandRepository } from "../src/control.repository.js";
@@ -15,6 +15,7 @@ async function start(server: Server): Promise<string> {
 }
 
 afterEach(async () => {
+  vi.unstubAllEnvs();
   await Promise.all(servers.splice(0).map((server) => new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()))));
 });
 
@@ -54,6 +55,29 @@ describe("control HTTP API", () => {
     });
     expect((await otherTenant.json() as { data: unknown }).data).toBeNull();
     expect((await fetch(`${base}/api/v1/control/commands/by-idempotency-key`)).status).toBe(400);
+  });
+
+  it("普通用户请求容忍空设备回调头，但仍拒绝无效的非空凭证", async () => {
+    vi.stubEnv("AUTH_GUARD_MODE", "enforce");
+    vi.stubEnv("DEVICE_CALLBACK_TOKEN", "");
+    vi.stubEnv("DEVICE_CALLBACK_TOKENS", "");
+    const base = await start(createControlHttpServer());
+    const headers = {
+      "content-type": "application/json",
+      "x-user-id": "user-admin",
+      "x-tenant-id": "tenant-demo",
+      "x-permissions": "device:read",
+    };
+
+    const omitted = await fetch(`${base}/api/v1/control/commands`, { headers });
+    expect(omitted.status).toBe(200);
+
+    const empty = await fetch(`${base}/api/v1/control/commands`, { headers: { ...headers, "x-device-token": "" } });
+    expect(empty.status).toBe(200);
+
+    const invalid = await fetch(`${base}/api/v1/control/commands`, { headers: { ...headers, "x-device-token": "invalid-device-token" } });
+    expect(invalid.status).toBe(401);
+    expect(await invalid.json()).toMatchObject({ code: "CONTROL-401", message: "设备回调凭证无效" });
   });
 
   it("没有身份或二次确认时拒绝控制指令，确认后进入队列", async () => {
