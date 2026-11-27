@@ -74,6 +74,7 @@
                 <el-icon :size="32"><VideoCameraFilled /></el-icon>
                 <span>{{ slotCamera(index) ? (slotCamera(index)!.streamUrl ? '设备离线' : '无流地址') : '未分配摄像机' }}</span>
               </div>
+              <span v-if="slotCamera(index) && isDemoCamera(slotCamera(index))" class="demo-footage-label">演示画面 · 公开测试源</span>
             </div>
             <div class="camera-actions split-actions">
               <el-button size="small" :disabled="!canControl || !slotCamera(index)" @click="openPtz(slotCamera(index)!)">云台</el-button>
@@ -479,6 +480,7 @@ function setScreenRef(cameraId: string, el: unknown) {
 
 /** 摄像机是否应展示播放器：必须有流地址且在线 */
 const playable = (camera: Camera) => Boolean(camera.streamUrl) && camera.status === 'ONLINE'
+const isDemoCamera = (camera?: Camera | null) => Boolean(camera?.name.startsWith('演示画面'))
 const cameraName = (cameraId: string) => cameraOptions.value.find((camera) => camera.id === cameraId)?.name ?? cameraId
 
 // —— 分屏监看（A13）：1/2/4/9 画面，每屏独立换台/截图/云台/全屏 ——
@@ -1176,6 +1178,19 @@ onUnmounted(() => {
 
 .camera-screen:fullscreen { height: 100%; border-radius: 0; }
 .recording-screen { height: 420px; }
+.demo-footage-label {
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  z-index: 2;
+  padding: 2px 8px;
+  border-radius: 4px;
+  background: rgba(15, 23, 42, .78);
+  color: #fde68a;
+  font-size: 12px;
+  line-height: 20px;
+  pointer-events: none;
+}
 
 .camera-placeholder {
   display: flex;

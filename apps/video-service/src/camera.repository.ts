@@ -130,10 +130,10 @@ export class InMemoryCameraRepository implements CameraRepository {
 export function demoCameras(tenantId = "tenant-demo"): Camera[] {
   const now = new Date().toISOString();
   return [
-    { id: "camera-001", tenantId, name: "东区一号田摄像头", plotCode: "511723-000001-01-00001-0000-5", status: "ONLINE", streamUrl: "https://example.invalid/live/camera-001.m3u8", createdAt: now, updatedAt: now },
-    { id: "camera-002", tenantId, name: "西区一号田摄像头", plotCode: "511723-000001-02-00005-0000-C", status: "ONLINE", streamUrl: "https://example.invalid/live/camera-002.m3u8", createdAt: now, updatedAt: now },
-    { id: "camera-003", tenantId, name: "联片一号田摄像头", plotCode: "511723-000001-03-00008-0000-P", status: "ONLINE", streamUrl: "https://example.invalid/live/camera-003.m3u8", createdAt: now, updatedAt: now },
-    { id: "camera-004", tenantId, name: "场部入口枪机", plotCode: "", status: "OFFLINE", streamUrl: "https://example.invalid/live/camera-004.m3u8", createdAt: now, updatedAt: now },
+    { id: "camera-001", tenantId, name: "演示画面 · 东区一号田", plotCode: "511723-000001-01-00001-0000-5", status: "ONLINE", streamUrl: "https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8", createdAt: now, updatedAt: now },
+    { id: "camera-002", tenantId, name: "演示画面 · 西区一号田", plotCode: "511723-000001-02-00005-0000-C", status: "ONLINE", streamUrl: "https://demo.unified-streaming.com/k8s/features/stable/video/tears-of-steel/tears-of-steel.ism/.m3u8", createdAt: now, updatedAt: now },
+    { id: "camera-003", tenantId, name: "演示画面 · 联片一号田", plotCode: "511723-000001-03-00008-0000-P", status: "ONLINE", streamUrl: "https://test-streams.mux.dev/tos_ismc/main.m3u8", createdAt: now, updatedAt: now },
+    { id: "camera-004", tenantId, name: "演示画面 · 场部入口", plotCode: "", status: "OFFLINE", streamUrl: "https://media.w3.org/2010/05/bunny/trailer.mp4", createdAt: now, updatedAt: now },
   ];
 }
 
