@@ -60,10 +60,11 @@ describe("ControlReceiptSweeper 超时收口", () => {
     ]);
     const sweeper = new ControlReceiptSweeper(repository, { timeoutMin: 15 });
 
-    expect(await sweeper.sweepOnce(nowMs)).toBe(2);
+    expect(await sweeper.sweepOnce(nowMs)).toBe(1);
 
     expect((await repository.find("tenant-demo", "queued-40"))?.status).toBe("FAILED");
-    expect((await repository.find("tenant-demo", "sent-20"))?.status).toBe("FAILED");
+    expect((await repository.find("tenant-demo", "sent-20"))?.status).toBe("SENT");
+    expect(await repository.findByIdempotencyKey("tenant-demo", "control-timeout-estop:sent-20")).toMatchObject({ type: "ESTOP", status: "QUEUED" });
     expect((await repository.find("tenant-demo", "acked-5"))?.status).toBe("ACKED");
     expect((await repository.find("tenant-demo", "done-100"))?.status).toBe("DONE");
     // 收口写清楚等了多久，人工回填时不用再去翻时间戳
@@ -111,12 +112,12 @@ describe("ControlReceiptSweeper 超时收口", () => {
       command({
         id: "cmd-evt",
         tenantId: "tenant-a",
-        status: "ACKED",
+        status: "QUEUED",
         type: "FERTILIZATION",
         plotCode: "511723-000001-01-00002-0000-1",
         deviceId: "device-fert-002",
-        ackedAt: new Date(nowMs - 30 * MINUTE).toISOString(),
-        version: 3,
+        createdAt: new Date(nowMs - 30 * MINUTE).toISOString(),
+        version: 1,
       }),
     ]);
     const { store, outbox, withTransaction } = makeRelay();
@@ -253,6 +254,45 @@ describe("ControlReceiptSweeper 超时收口", () => {
     expect(await sweeper.sweepOnce(nowMs)).toBe(1);
     expect(failed).toEqual(["bad"]);
     expect((await repository.find("tenant-demo", "good"))?.status).toBe("FAILED");
+  });
+
+  it("普通 SENT/ACKED/PAUSED 超时先建急停，逐条确认 DONE 后才收口", async () => {
+    const repository = new InMemoryControlCommandRepository([
+      command({ id: "normal-sent", status: "SENT", sentAt: new Date(nowMs - 40 * MINUTE).toISOString() }),
+      command({ id: "normal-acked", status: "ACKED", ackedAt: new Date(nowMs - 40 * MINUTE).toISOString() }),
+      command({ id: "normal-paused", status: "PAUSED", pausedAt: new Date(nowMs - 40 * MINUTE).toISOString() }),
+    ]);
+    const sweeper = new ControlReceiptSweeper(repository, { timeoutMin: 15 });
+
+    expect(await sweeper.sweepOnce(nowMs)).toBe(0);
+    for (const id of ["normal-sent", "normal-acked", "normal-paused"]) {
+      expect((await repository.find("tenant-demo", id))?.status).not.toBe("FAILED");
+      const stop = await repository.findByIdempotencyKey("tenant-demo", `control-timeout-estop:${id}`);
+      expect(stop).toMatchObject({ type: "ESTOP", status: "QUEUED", parameters: { targetCommandId: id } });
+      expect(await repository.transition("tenant-demo", { id: stop!.id, status: "SENT", at: new Date(nowMs).toISOString(), version: stop!.version })).not.toBeNull();
+      const sent = await repository.find("tenant-demo", stop!.id);
+      expect(await repository.transition("tenant-demo", {
+        id: stop!.id, status: "DONE", at: new Date(nowMs).toISOString(), version: sent!.version, result: { confirmed: true },
+      })).not.toBeNull();
+    }
+
+    expect(await sweeper.sweepOnce(nowMs)).toBe(3);
+    for (const id of ["normal-sent", "normal-acked", "normal-paused"]) {
+      expect((await repository.find("tenant-demo", id))?.status).toBe("FAILED");
+    }
+  });
+
+  it("QUEUED 拖拉机超时可直接失败，不创建无现场执行对象的急停", async () => {
+    const repository = new InMemoryControlCommandRepository([
+      command({
+        id: "tractor-queued", type: "SEEDING", status: "QUEUED",
+        createdAt: new Date(nowMs - 40 * MINUTE).toISOString(), idempotencyKey: "tractor:job-queued:stage:1",
+      }),
+    ]);
+    const sweeper = new ControlReceiptSweeper(repository, { timeoutMin: 15 });
+    expect(await sweeper.sweepOnce(nowMs)).toBe(1);
+    expect((await repository.find("tenant-demo", "tractor-queued"))?.status).toBe("FAILED");
+    expect(await repository.findByIdempotencyKey("tenant-demo", "control-timeout-estop:tractor-queued")).toBeNull();
   });
 
   it("拖拉机超时先建急停，确认停车后才收口原指令", async () => {
@@ -431,8 +471,8 @@ describe("ControlReceiptSweeper 超时收口", () => {
 
   it("等待急停的旧拖拉机指令不会饿死后续普通超时候选", async () => {
     const repository = new InMemoryControlCommandRepository([
-      command({ id: "a-tractor", type: "SEEDING", createdAt: new Date(nowMs - 40 * MINUTE).toISOString(), idempotencyKey: "tractor:job-a:stage:1" }),
-      command({ id: "b-tractor", type: "SEEDING", createdAt: new Date(nowMs - 40 * MINUTE).toISOString(), idempotencyKey: "tractor:job-b:stage:1" }),
+      command({ id: "a-tractor", type: "SEEDING", status: "SENT", sentAt: new Date(nowMs - 40 * MINUTE).toISOString(), createdAt: new Date(nowMs - 40 * MINUTE).toISOString(), idempotencyKey: "tractor:job-a:stage:1" }),
+      command({ id: "b-tractor", type: "SEEDING", status: "SENT", sentAt: new Date(nowMs - 40 * MINUTE).toISOString(), createdAt: new Date(nowMs - 40 * MINUTE).toISOString(), idempotencyKey: "tractor:job-b:stage:1" }),
       command({ id: "z-normal", type: "IRRIGATION", createdAt: new Date(nowMs - 40 * MINUTE).toISOString() }),
     ]);
     const sweeper = new ControlReceiptSweeper(repository, { timeoutMin: 15, batchSize: 2 });
@@ -440,8 +480,8 @@ describe("ControlReceiptSweeper 超时收口", () => {
     expect(await sweeper.sweepOnce(nowMs)).toBe(0);
     expect(await sweeper.sweepOnce(nowMs)).toBe(1);
     expect((await repository.find("tenant-demo", "z-normal"))?.status).toBe("FAILED");
-    expect((await repository.find("tenant-demo", "a-tractor"))?.status).toBe("QUEUED");
-    expect((await repository.find("tenant-demo", "b-tractor"))?.status).toBe("QUEUED");
+    expect((await repository.find("tenant-demo", "a-tractor"))?.status).toBe("SENT");
+    expect((await repository.find("tenant-demo", "b-tractor"))?.status).toBe("SENT");
   });
 
   it("人工拖拉机安全急停按普通指令收口，不再创建指向急停的急停", async () => {

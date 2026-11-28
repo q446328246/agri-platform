@@ -35,12 +35,12 @@ const DEVICES_BY_COMMAND: Record<string, readonly string[]> = {
  * 自动指令必须落到台账设备——auto-* 伪设备没有领取方，指令会永远停在 QUEUED。
  * 拉取失败返回空集，消费方按「无设备不建单」留痕，不猜一台设备。
  */
-function createDeviceResolver(iotUrl: string): (plotCode: string, commandType: string) => Promise<Array<{ id: string }>> {
-  return async (plotCode, commandType) => {
+function createDeviceResolver(iotUrl: string, tenantId: string): (plotCode: string, commandType: string, eventTenantId?: string) => Promise<Array<{ id: string }>> {
+  return async (plotCode, commandType, eventTenantId = tenantId) => {
     const types = DEVICES_BY_COMMAND[commandType] ?? [];
     try {
       const response = await fetch(`${iotUrl}/api/v1/devices?plotCode=${encodeURIComponent(plotCode)}&size=200`, {
-        headers: SERVICE_IDENTITY,
+        headers: { ...SERVICE_IDENTITY, "x-tenant-id": eventTenantId },
         signal: AbortSignal.timeout(3000),
       });
       if (!response.ok) return [];
@@ -97,13 +97,14 @@ async function bootstrap(): Promise<void> {
     store = new InMemoryEventLogStore();
   }
 
+  const tenantId = process.env.TENANT_ID?.trim() || DEFAULT_TENANT;
   const { consumer } = createControlEventConsumer(commands, store, {
     group: process.env.CONTROL_CONSUMER_GROUP ?? "control-service",
     pollIntervalMs,
     // 越限补灌定额（D3 口径一）：缺省 15mm，在确认的 10–20 范围内，按土壤质地与作物需水调整
     supplementIrrigationMm: parseEnvNumber(process.env.AUTO_SUPPLEMENT_IRRIGATION_MM, 15),
     // 自动指令解析真实水肥设备逐台建单，不再产生无领取方的 auto-* 伪设备指令
-    resolveDevices: createDeviceResolver(process.env.IOT_SERVICE_URL ?? "http://127.0.0.1:3003"),
+    resolveDevices: createDeviceResolver(process.env.IOT_SERVICE_URL ?? "http://127.0.0.1:3003", tenantId),
     onSkip: (reason) => console.warn(`[control-service] 自动指令未建单：${reason}`),
     onError: (topic, eventId, error, attempt) => {
       console.error(`[control-service] 事件处理失败 topic=${topic} eventId=${eventId} attempt=${attempt}`, error.message);
@@ -112,7 +113,6 @@ async function bootstrap(): Promise<void> {
 
   // SQL 模式：超时收口与超时事件同事务落 control_outbox，再由中继写进共享事件日志
   const db = client;
-  const tenantId = process.env.TENANT_ID?.trim() || DEFAULT_TENANT;
   const relayContext = { tenantId, traceId: "control-relay", producer: "control" };
   const relay = db ? new OutboxService(new SqlControlOutboxStore(db), new EventLogPublisher(store, relayContext), relayContext) : undefined;
   relay?.start(Number(process.env.CONTROL_OUTBOX_RELAY_INTERVAL_MS ?? 1000));

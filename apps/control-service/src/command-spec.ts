@@ -97,6 +97,13 @@ export interface IrrigationPlan {
 const SQUARE_METERS_PER_MU = 666.67;
 const DEFAULT_FLOW_M3H = 20;
 
+/** 单条指令的参数与曲线上限：避免极端面积、分区数或作业时长拖垮计算与消息体 */
+export const MAX_AREA_MU = 10_000;
+export const MAX_OPERATION_DURATION_MIN = 7 * 24 * 60;
+export const MAX_IRRIGATION_ZONES = 200;
+export const MAX_FERTILIZER_KG_PER_MU = 1_000;
+export const MAX_IRRIGATION_CURVE_POINTS = 721;
+
 /** 亩面积下的用水量，单位立方米 */
 export function waterVolumeOf(areaMu: number, targetMm: number): number {
   return Number(((areaMu * SQUARE_METERS_PER_MU * targetMm) / 1000).toFixed(2));
@@ -147,37 +154,48 @@ export function validateIrrigationParameters(parameters: Record<string, unknown>
       errors.push("zones 必须是数组");
     } else if (parameters.zones.length === 0) {
       errors.push("zones 不能为空");
+    } else if (parameters.zones.length > MAX_IRRIGATION_ZONES) {
+      errors.push(`zones 不能超过 ${MAX_IRRIGATION_ZONES} 个分区`);
     } else {
       parameters.zones.forEach((zone, index) => {
+        if (!zone || typeof zone !== "object" || Array.isArray(zone)) {
+          errors.push(`第 ${index + 1} 个分区必须是对象`);
+          return;
+        }
         const item = zone as Record<string, unknown>;
         const areaMu = Number(item.areaMu);
         const targetMm = Number(item.targetMm);
-        if (!(areaMu > 0)) errors.push(`第 ${index + 1} 个分区 areaMu 必须大于 0`);
-        if (!(targetMm > 0 && targetMm <= 100)) errors.push(`第 ${index + 1} 个分区 targetMm 需在 0 到 100 之间`);
+        if (!Number.isFinite(areaMu) || !(areaMu > 0)) errors.push(`第 ${index + 1} 个分区 areaMu 必须大于 0 且为有限数字`);
+        else if (areaMu > MAX_AREA_MU) errors.push(`第 ${index + 1} 个分区 areaMu 不能超过 ${MAX_AREA_MU}`);
+        if (!Number.isFinite(targetMm) || !(targetMm > 0 && targetMm <= 100)) errors.push(`第 ${index + 1} 个分区 targetMm 需在 0 到 100 之间且为有限数字`);
       });
     }
   }
   const flow = parameters.flowM3h;
-  if (flow !== undefined && !(Number(flow) > 0 && Number(flow) <= 500)) errors.push("flowM3h 需在 0 到 500 之间");
+  if (flow !== undefined) {
+    const value = Number(flow);
+    if (!Number.isFinite(value) || !(value > 0 && value <= 500)) errors.push("flowM3h 需在 0 到 500 之间且为有限数字");
+  }
   const recipe = parameters.recipe as Record<string, unknown> | undefined;
   if (recipe !== undefined) {
-    if (typeof recipe !== "object" || recipe === null) {
+    if (typeof recipe !== "object" || recipe === null || Array.isArray(recipe)) {
       errors.push("recipe 必须是对象");
     } else {
       const values = ["nitrogen", "phosphorus", "potassium"].map((key) => Number(recipe[key]));
-      if (values.some((value) => !Number.isFinite(value) || value < 0)) errors.push("配比氮磷钾必须是非负数");
+      if (values.some((value) => !Number.isFinite(value) || value < 0)) errors.push("配比氮磷钾必须是非负有限数字");
+      else if (values.some((value) => value > MAX_FERTILIZER_KG_PER_MU)) errors.push(`配比氮磷钾单项不能超过 ${MAX_FERTILIZER_KG_PER_MU} 千克/亩`);
       else if (values.reduce((sum, value) => sum + value, 0) <= 0) errors.push("配比氮磷钾不能全为 0");
     }
   }
   const stir = parameters.stir as Record<string, unknown> | undefined;
   if (stir !== undefined) {
-    if (typeof stir !== "object" || stir === null) {
+    if (typeof stir !== "object" || stir === null || Array.isArray(stir)) {
       errors.push("stir 必须是对象");
     } else {
       const durationMin = Number(stir.durationMin);
       const rpm = Number(stir.rpm);
-      if (!(durationMin >= 1 && durationMin <= 120)) errors.push("搅拌时长需在 1 到 120 分钟之间");
-      if (!(rpm >= 0 && rpm <= 300)) errors.push("搅拌转速需在 0 到 300 转/分之间");
+      if (!Number.isFinite(durationMin) || !(durationMin >= 1 && durationMin <= 120)) errors.push("搅拌时长需在 1 到 120 分钟之间且为有限数字");
+      if (!Number.isFinite(rpm) || !(rpm >= 0 && rpm <= 300)) errors.push("搅拌转速需在 0 到 300 转/分之间且为有限数字");
     }
   }
   return errors;
@@ -187,14 +205,18 @@ export function validateIrrigationParameters(parameters: Record<string, unknown>
 export function validateOperationParameters(parameters: Record<string, unknown>): string[] {
   const errors: string[] = [];
   const areaMu = Number(parameters.areaMu);
-  if (!(areaMu > 0)) errors.push("areaMu 必须大于 0");
+  if (!Number.isFinite(areaMu) || !(areaMu > 0)) errors.push("areaMu 必须大于 0 且为有限数字");
+  else if (areaMu > MAX_AREA_MU) errors.push(`areaMu 不能超过 ${MAX_AREA_MU}`);
   const durationMin = Number(parameters.durationMin);
-  if (!(durationMin > 0)) errors.push("durationMin 必须大于 0");
+  if (!Number.isFinite(durationMin) || !(durationMin > 0)) errors.push("durationMin 必须大于 0 且为有限数字");
+  else if (durationMin > MAX_OPERATION_DURATION_MIN) errors.push(`durationMin 不能超过 ${MAX_OPERATION_DURATION_MIN} 分钟`);
   return errors;
 }
 
 /** 校验指令参数：水肥类与作业类指令进入细分校验，其余保持自由参数 */
 export function validateCommandParameters(type: string, parameters: Record<string, unknown>): string[] {
+  // 执行包络只能由服务端现算，客户端不得通过 parameters.plan 拉长超时阈值或伪造现场执行量。
+  if (Object.prototype.hasOwnProperty.call(parameters, "plan")) return ["parameters.plan 由服务端计算，不允许客户端传入"];
   if (type === "IRRIGATION" || type === "FERTILIZATION") return validateIrrigationParameters(parameters);
   if ((OPERATION_COMMAND_TYPES as readonly string[]).includes(type)) return validateOperationParameters(parameters);
   return [];
@@ -210,46 +232,57 @@ export function buildIrrigationPlan(input: IrrigationPlanInput): IrrigationPlan 
   const errors = validateIrrigationParameters({ zones: input.zones, ...(input.flowM3h !== undefined ? { flowM3h: input.flowM3h } : {}), ...(input.recipe ? { recipe: input.recipe } : {}), ...(input.stir ? { stir: input.stir } : {}) });
   if (errors.length > 0) throw new Error(errors.join("；"));
 
-  const flowM3h = input.flowM3h && input.flowM3h > 0 ? input.flowM3h : DEFAULT_FLOW_M3H;
+  const requestedFlow = Number(input.flowM3h);
+  const flowM3h = Number.isFinite(requestedFlow) && requestedFlow > 0 ? requestedFlow : DEFAULT_FLOW_M3H;
   const warnings: string[] = [];
   let cursorMin = 0;
   const zones: IrrigationZonePlan[] = input.zones.map((zone, index) => {
     const areaMu = Number(zone.areaMu);
     const targetMm = Number(zone.targetMm);
     const waterVolume = waterVolumeOf(areaMu, targetMm);
-    const durationMin = Number(((waterVolume / flowM3h) * 60).toFixed(1));
+    const durationMin = Number(((waterVolume / flowM3h) * 60).toPrecision(3));
     const plan: IrrigationZonePlan = {
       zoneCode: zone.zoneCode?.trim() || `ZONE-${String(index + 1).padStart(2, "0")}`,
       areaMu,
       targetMm,
       waterVolume,
       durationMin,
-      startMin: Number(cursorMin.toFixed(1)),
-      endMin: Number((cursorMin + durationMin).toFixed(1)),
+      startMin: Number(cursorMin.toPrecision(3)),
+      endMin: Number((cursorMin + durationMin).toPrecision(3)),
     };
     cursorMin += durationMin;
     return plan;
   });
 
   const totalWaterVolume = Number(zones.reduce((sum, zone) => sum + zone.waterVolume, 0).toFixed(2));
-  const totalDurationMin = Number(cursorMin.toFixed(1));
+  const totalDurationMin = Number(cursorMin.toPrecision(3));
   if (totalDurationMin > 240) warnings.push("总时长超过 4 小时，建议分次灌溉以避免深层渗漏");
 
+  // 常规方案仍按 5 分钟采样；超长方案自动放大步长，曲线点数（含末尾）严格不超过上限。
+  const sampleStepMin = Math.max(5, Math.ceil(totalDurationMin / (MAX_IRRIGATION_CURVE_POINTS - 1) / 5) * 5);
   const curve: IrrigationCurvePoint[] = [];
-  for (let minute = 0; minute <= totalDurationMin; minute += 5) {
+  for (let minute = 0; minute < totalDurationMin; minute += sampleStepMin) {
     const active = zones.find((zone) => minute >= zone.startMin && minute < zone.endMin);
     const cumulative = Number(Math.min(totalWaterVolume, (flowM3h * minute) / 60).toFixed(2));
     curve.push({ minute, flowM3h: active ? flowM3h : 0, cumulativeM3: cumulative });
+  }
+  if (curve.at(-1)?.minute !== totalDurationMin) {
+    curve.push({ minute: totalDurationMin, flowM3h: 0, cumulativeM3: totalWaterVolume });
   }
 
   const plan: IrrigationPlan = { plotCode: input.plotCode ?? "", flowM3h, totalAreaMu: Number(zones.reduce((sum, zone) => sum + zone.areaMu, 0).toFixed(2)), totalWaterVolume, totalDurationMin, zones, curve, warnings };
   if (input.recipe) {
     const totalAreaMu = plan.totalAreaMu;
+    const recipe = {
+      nitrogen: Number(input.recipe.nitrogen),
+      phosphorus: Number(input.recipe.phosphorus),
+      potassium: Number(input.recipe.potassium),
+    };
     plan.recipe = {
-      ...input.recipe,
-      totalKg: Number(((input.recipe.nitrogen + input.recipe.phosphorus + input.recipe.potassium) * totalAreaMu).toFixed(2)),
+      ...recipe,
+      totalKg: Number(((recipe.nitrogen + recipe.phosphorus + recipe.potassium) * totalAreaMu).toFixed(2)),
     };
   }
-  if (input.stir) plan.stir = input.stir;
+  if (input.stir) plan.stir = { durationMin: Number(input.stir.durationMin), rpm: Number(input.stir.rpm) };
   return plan;
 }

@@ -6,7 +6,7 @@ import { isDeepStrictEqual } from "node:util";
 import { isJobCommandType, type ApiResponse, type PageResult } from "@agri/contracts";
 import type { PrismaClientLike, Tx } from "@agri/db";
 import type { OutboxService } from "@agri/mq";
-import { authorizeRequest, isDeviceCallbackAuthorized } from "@agri/shared";
+import { authorizeRequest, configuredDeviceCallbackTenant, isDeviceCallbackAuthorized } from "@agri/shared";
 
 import { buildFinishedEvent, DEFAULT_FERTILIZER_DENSITY_KG_PER_L } from "./command-finished.js";
 import { buildIrrigationPlan, executionPlanOf, validateCommandParameters } from "./command-spec.js";
@@ -47,6 +47,12 @@ const CONFIRM_REQUIRED_TYPES: readonly ControlCommandType[] = ["ESTOP", "POWER_O
 /** 超时未回执的默认阈值（分钟），可用 CONTROL_RECEIPT_TIMEOUT_MIN 调整 */
 export const DEFAULT_RECEIPT_TIMEOUT_MIN = 15;
 
+/** HTTP JSON 请求体上限，避免超大 zones/curve 参数占用内存与事件循环 */
+export const MAX_JSON_BODY_BYTES = 1024 * 1024;
+
+/** 设备时钟允许超前服务端的最大偏差，超出的回执时刻一律拒绝 */
+export const DEFAULT_RECEIPT_CLOCK_SKEW_MS = 5 * 60_000;
+
 /** 网关一次轮询最多取多少条在途指令 */
 const MAX_PENDING_PAGE_SIZE = 50;
 
@@ -59,6 +65,12 @@ export const DEFAULT_TENANT = "tenant-demo";
  */
 export function resolveReceiptTimeoutMin(override?: number): number {
   return Math.max(1, Number(override ?? process.env.CONTROL_RECEIPT_TIMEOUT_MIN ?? DEFAULT_RECEIPT_TIMEOUT_MIN) || DEFAULT_RECEIPT_TIMEOUT_MIN);
+}
+
+/** 回执时钟偏差必须是有限非负数；非法配置回落到默认五分钟 */
+export function resolveReceiptClockSkewMs(override?: number): number {
+  const value = Number(override ?? process.env.CONTROL_RECEIPT_CLOCK_SKEW_MS ?? DEFAULT_RECEIPT_CLOCK_SKEW_MS);
+  return Number.isFinite(value) && value >= 0 ? value : DEFAULT_RECEIPT_CLOCK_SKEW_MS;
 }
 
 /** 列表与回执响应附带的在途信息 */
@@ -80,29 +92,57 @@ function trace(req: IncomingMessage): string {
   return req.headers["x-request-id"]?.toString() || randomUUID();
 }
 
-/** 非空设备回调凭证无效时按认证错误响应，不能退回到请求头自报租户。 */
+/** 回调凭证校验失败，按认证错误响应，不能退回到请求头自报租户。 */
 class DeviceCallbackAuthorizationError extends Error {
-  readonly status = 401;
+  constructor(readonly status: 401 | 403, message: string) {
+    super(message);
+  }
+}
+
+/** HTTP 请求体错误保留状态码，不能把超限误报成普通 JSON 400 */
+class JsonBodyTooLargeError extends Error {
+  readonly status = 413;
 
   constructor() {
-    super("设备回调凭证无效");
+    super(`请求体不能超过 ${MAX_JSON_BODY_BYTES} 字节`);
   }
+}
+
+/** 设备回调租户由凭证反查；租户头只能与凭证一致，不能用来扩大凭证范围。 */
+function callbackTenantOf(req: IncomingMessage): string | undefined {
+  const token = req.headers["x-device-token"]?.toString();
+  if (!token) return undefined;
+  if (!isDeviceCallbackAuthorized(token)) throw new DeviceCallbackAuthorizationError(401, "设备回调凭证无效");
+  const tenantId = configuredDeviceCallbackTenant(token)!;
+  const suppliedTenant = req.headers["x-tenant-id"]?.toString().trim();
+  if (suppliedTenant !== undefined && suppliedTenant !== tenantId) {
+    throw new DeviceCallbackAuthorizationError(403, "回调凭证不属于该租户");
+  }
+  return tenantId;
 }
 
 /**
  * 指令台账按租户隔离。
  * 租户只认网关透传的可信身份头（客户端自报的 x-tenant-id 已在网关丢弃），请求体里的
- * tenantId 一律忽略；空设备回调头按未提供处理，非空无效凭证返回 401。
+ * tenantId 一律忽略；设备回调从令牌反查租户，避免共享令牌跨租户冒用。
  */
 function tenantOf(req: IncomingMessage): string {
-  const deviceToken = req.headers["x-device-token"]?.toString();
-  if (deviceToken && !isDeviceCallbackAuthorized(deviceToken)) throw new DeviceCallbackAuthorizationError();
-  return req.headers["x-tenant-id"]?.toString().trim() || process.env.TENANT_ID?.trim() || DEFAULT_TENANT;
+  const callbackTenant = callbackTenantOf(req);
+  const suppliedTenant = req.headers["x-tenant-id"]?.toString().trim();
+  return callbackTenant ?? (suppliedTenant || process.env.TENANT_ID?.trim() || DEFAULT_TENANT);
 }
 
 async function json(req: IncomingMessage): Promise<Record<string, unknown>> {
+  const declaredLength = Number(req.headers["content-length"]);
+  if (Number.isFinite(declaredLength) && declaredLength > MAX_JSON_BODY_BYTES) throw new JsonBodyTooLargeError();
   const chunks: Buffer[] = [];
-  for await (const chunk of req) chunks.push(Buffer.from(chunk));
+  let size = 0;
+  for await (const chunk of req) {
+    const buffer = Buffer.from(chunk);
+    size += buffer.length;
+    if (size > MAX_JSON_BODY_BYTES) throw new JsonBodyTooLargeError();
+    chunks.push(buffer);
+  }
   const value: unknown = chunks.length ? JSON.parse(Buffer.concat(chunks).toString("utf8")) : {};
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("请求体必须是 JSON 对象");
   return value as Record<string, unknown>;
@@ -123,11 +163,13 @@ function hasExplicitReceiptAt(value: unknown): boolean {
   return value !== undefined && value !== null && value !== "";
 }
 
-/** 回执时间：普通回执缺省取当前时间；可能解除暂停的回执必须显式带时刻 */
-function receiptAt(value: unknown): string {
-  if (!hasExplicitReceiptAt(value)) return new Date().toISOString();
+/** 回执时间：普通回执缺省取服务端当前时间；显式时刻只允许在允许的时钟偏差内 */
+function receiptAt(value: unknown, nowMs: number, clockSkewMs: number): string {
+  if (!hasExplicitReceiptAt(value)) return new Date(nowMs).toISOString();
   if (typeof value !== "string" || !Number.isFinite(Date.parse(value))) throw new Error("at 需为 ISO 时间字符串");
-  return new Date(value).toISOString();
+  const atMs = Date.parse(value);
+  if (atMs > nowMs + clockSkewMs) throw new Error(`at 不能晚于服务端当前时间（允许时钟偏差 ${clockSkewMs} 毫秒）`);
+  return new Date(atMs).toISOString();
 }
 
 /**
@@ -167,6 +209,7 @@ function sameIdempotentRequest(existing: ControlCommand, requested: ControlComma
   return existing.deviceId === requested.deviceId
     && existing.plotCode === requested.plotCode
     && existing.type === requested.type
+    && existing.scheduledAt === requested.scheduledAt
     && isDeepStrictEqual(existing.parameters, requested.parameters);
 }
 
@@ -213,6 +256,8 @@ function query(search: URLSearchParams, timeoutMin: number): {
 /** HTTP 装配参数：`outbox` 与 `withTransaction` 必须成对给出 */
 export interface ControlHttpOptions {
   receiptTimeoutMin?: number;
+  /** 设备回执时钟允许超前服务端的毫秒数；缺省五分钟 */
+  receiptClockSkewMs?: number;
   /** 料液密度（kg/L）：升计量设备回执换算施肥千克数用；缺省 1.0，按现场配方调整 */
   fertilizerDensityKgPerL?: number;
   /** 本地消息表；配置后灌溉结单同事务推一条完成事件 */
@@ -231,10 +276,13 @@ export function createControlHttpServer(
     throw new Error("灌溉完成事件要落消息表时必须配置事务句柄，避免状态与事件分家");
   }
   const timeoutMin = resolveReceiptTimeoutMin(options.receiptTimeoutMin);
+  const receiptClockSkewMs = resolveReceiptClockSkewMs(options.receiptClockSkewMs);
   const fertilizerDensityKgPerL = options.fertilizerDensityKgPerL ?? DEFAULT_FERTILIZER_DENSITY_KG_PER_L;
   const outbox = options.outbox;
   const withTransaction = options.withTransaction;
   const authorizations = options.authorizations;
+  const authorizedAt = async (tenantId: string, deviceId: string, plotCode: string, atIso: string): Promise<boolean> =>
+    !authorizations || await authorizations.count(tenantId) === 0 || await authorizations.covers(tenantId, deviceId, plotCode, atIso);
   return createServer(async (req, res) => {
     const traceId = trace(req);
     const url = new URL(req.url ?? "/", "http://localhost");
@@ -387,12 +435,9 @@ export function createControlHttpServer(
         }
         // 范围管控（方案 14.3）：启用后人工下发必须命中「设备 + 地块 + 当前时刻」的授权窗口。
         // 空表 = 未启用（放行）；事件自动指令不走这条入口，不受此约束
-        if (authorizations && (await authorizations.count(command.tenantId)) > 0) {
-          const covered = await authorizations.covers(command.tenantId, command.deviceId, command.plotCode, new Date().toISOString());
-          if (!covered) {
-            send(res, 403, null, traceId, "超出作业授权范围：该设备/地块当前时刻没有有效授权，请先在「作业授权」里建档或改期执行");
-            return;
-          }
+        if (!await authorizedAt(command.tenantId, command.deviceId, command.plotCode, scheduledAt ?? new Date().toISOString())) {
+          send(res, 403, null, traceId, "超出作业授权范围：该设备/地块在计划执行时刻没有有效授权，请先在「作业授权」里建档或改期执行");
+          return;
         }
         const created = await repository.create(command);
         if (!created) {
@@ -468,32 +513,55 @@ export function createControlHttpServer(
       // 免得网关重试时拿到 409 再猜自己有没有领到过。
       if (req.method === "POST" && url.pathname === "/api/v1/control/device/dispatch") {
         const body = await json(req);
-        const tenantId = tenantOf(req);
+        const nowMs = Date.now();
+        const callbackTenant = callbackTenantOf(req);
+        const tenantId = callbackTenant ?? tenantOf(req);
         const target = await repository.find(tenantId, requiredText(body.commandId, "commandId"));
         if (!target) { send(res, 404, null, traceId, "指令不存在"); return; }
-        const deviceId = receiptText(body.deviceId, "deviceId");
+        const deviceId = callbackTenant ? requiredText(body.deviceId, "deviceId") : receiptText(body.deviceId, "deviceId");
         if (deviceId && deviceId !== target.deviceId) { send(res, 409, null, traceId, "指令不属于该设备，不能下发"); return; }
-        if (target.status === "FAILED") { send(res, 409, null, traceId, "指令已标记失败，不能再次下发"); return; }
-        if (target.status === "QUEUED" && isJobCommandType(target.type) && await repository.hasActiveJob(tenantId, target.deviceId, target.id)) {
+        if (target.status === "FAILED" && body.requireQueued !== true) { send(res, 409, null, traceId, "指令已标记失败，不能再次下发"); return; }
+        if (target.status !== "QUEUED") {
+          // MQTT 出站队列恢复时只允许补发 SENT；其余状态统一返回 dispatchable:false，供中继清理 outbox。
+          // 普通网关重试仍按原口径幂等返回，避免网络重试改变 HTTP/Modbus 通道行为。
+          if (body.requireQueued === true) send(res, 200, { ...toView(target, timeoutMin, nowMs), dispatchable: target.status === "SENT" }, traceId);
+          else send(res, 200, toView(target, timeoutMin, nowMs), traceId);
+          return;
+        }
+        if (target.scheduledAt !== undefined && Date.parse(target.scheduledAt) > nowMs) {
+          send(res, 409, null, traceId, "定时指令尚未到执行时间，不能提前下发");
+          return;
+        }
+        // 建单时的目标状态可能已过期，领取前必须按当前状态重新校验暂停/恢复联动。
+        if (target.type === "PAUSE" || target.type === "RESUME") {
+          const targetId = typeof target.parameters.targetCommandId === "string" ? target.parameters.targetCommandId.trim() : "";
+          const linkedTarget = targetId ? await repository.find(tenantId, targetId) : null;
+          if (!linkedTarget) { send(res, 409, null, traceId, "目标指令不存在，不能下发暂停/恢复指令"); return; }
+          if (linkedTarget.deviceId !== target.deviceId) { send(res, 409, null, traceId, "目标指令不属于该设备，不能下发暂停/恢复指令"); return; }
+          const allowed: readonly ControlCommandStatus[] = target.type === "PAUSE" ? ["SENT", "ACKED"] : ["PAUSED"];
+          if (!allowed.includes(linkedTarget.status)) {
+            send(res, 409, null, traceId, `目标指令当前状态为 ${linkedTarget.status}，不能下发${target.type === "PAUSE" ? "暂停" : "恢复"}指令`);
+            return;
+          }
+        }
+        if (isJobCommandType(target.type) && await repository.hasActiveJob(tenantId, target.deviceId, target.id)) {
           send(res, 409, null, traceId, "作业联锁：设备已有其它在途作业指令");
           return;
         }
-        if (target.status !== "QUEUED") {
-          // MQTT 出站队列恢复时只允许补发 SENT；ACKED/PAUSED 说明设备已接收，终态更不能发。
-          // 普通网关重试仍按原口径幂等返回，避免网络重试改变 HTTP/Modbus 通道行为。
-          if (body.requireQueued === true) send(res, 200, { ...toView(target, timeoutMin, Date.now()), dispatchable: target.status === "SENT" }, traceId);
-          else send(res, 200, toView(target, timeoutMin, Date.now()), traceId);
+        // 建单校验计划时刻，领取时再校验当前授权；窗口已撤销或到点后无授权都不得下发。
+        if (!await authorizedAt(tenantId, target.deviceId, target.plotCode, new Date(nowMs).toISOString())) {
+          send(res, 403, null, traceId, "超出作业授权范围：该设备/地块当前时刻没有有效授权，不能下发指令");
           return;
         }
         const message = receiptText(body.message, "message");
         const updated = await repository.transition(tenantId, {
           id: target.id,
           status: "SENT",
-          at: receiptAt(body.at),
+          at: receiptAt(body.at, nowMs, receiptClockSkewMs),
           version: target.version,
           ...(message === undefined ? {} : { message }),
         });
-        if (!updated) { send(res, 409, null, traceId, "指令状态已被其它回执推进，请刷新后重试"); return; }
+        if (!updated) { send(res, 409, null, traceId, "指令状态已被其它回执推进或尚未到执行时间，请刷新后重试"); return; }
         send(res, 200, { ...toView(updated, timeoutMin, Date.now()), ...(body.requireQueued === true ? { dispatchable: true } : {}) }, traceId);
         return;
       }
@@ -502,7 +570,10 @@ export function createControlHttpServer(
       // 急停指令的 DONE 必须带 result.confirmed=true，否则视为「没确认到位」不予结单。
       if (req.method === "POST" && url.pathname === "/api/v1/control/device/receipt") {
         const body = await json(req);
-        const tenantId = tenantOf(req);
+        const receivedAtMs = Date.now();
+        const receivedAt = new Date(receivedAtMs).toISOString();
+        const callbackTenant = callbackTenantOf(req);
+        const tenantId = callbackTenant ?? tenantOf(req);
         const status = requiredText(body.status, "status") as ControlCommandStatus;
         if (!RECEIPT_STATUSES.includes(status)) {
           send(res, 400, null, traceId, `status 需为 ${RECEIPT_STATUSES.join("/")} 之一，下发确认请用 /device/dispatch`);
@@ -512,11 +583,11 @@ export function createControlHttpServer(
         const result = receiptResult(body.result);
         // 报文本身先验完再查状态机：`at` 不合法属于请求体错误，不该因为指令恰好在别的状态被报成 409
         const explicitAt = hasExplicitReceiptAt(body.at);
-        const at = receiptAt(body.at);
+        const at = receiptAt(body.at, receivedAtMs, receiptClockSkewMs);
         if (status === "FAILED" && message === undefined) throw new Error("FAILED 回执必须说明失败原因（message）");
         const target = await repository.find(tenantId, requiredText(body.commandId, "commandId"));
         if (!target) { send(res, 404, null, traceId, "指令不存在"); return; }
-        const deviceId = receiptText(body.deviceId, "deviceId");
+        const deviceId = callbackTenant ? requiredText(body.deviceId, "deviceId") : receiptText(body.deviceId, "deviceId");
         if (deviceId && deviceId !== target.deviceId) { send(res, 409, null, traceId, "回执设备与指令设备不一致"); return; }
         // 急停/断电的 DONE 必须有到位确认，否则等于「没人确认设备真的停了」就结单
         if (CONFIRM_REQUIRED_TYPES.includes(target.type) && status === "DONE" && result?.confirmed !== true) {
@@ -610,7 +681,8 @@ export function createControlHttpServer(
               tenantId,
               target.deviceId,
               target.id,
-              at,
+              // 安全收口使用服务端接收时间，不回写设备可能迟报的历史 at；仓储再逐行取安全时序下限。
+              receivedAt,
               `设备已由${target.type === "ESTOP" ? "急停" : "断电"}指令 ${target.id} 确认停车，原作业指令收口为失败`,
               tx,
             );
@@ -711,7 +783,7 @@ export function createControlHttpServer(
 
       send(res, 404, null, traceId, "接口不存在");
     } catch (error) {
-      if (error instanceof DeviceCallbackAuthorizationError) {
+      if (error instanceof DeviceCallbackAuthorizationError || error instanceof JsonBodyTooLargeError) {
         send(res, error.status, null, traceId, error.message);
         return;
       }

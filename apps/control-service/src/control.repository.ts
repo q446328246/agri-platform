@@ -33,6 +33,9 @@ export type ControlCommandStatus = (typeof CONTROL_STATUSES)[number];
 export const PENDING_STATUSES: readonly ControlCommandStatus[] = ["QUEUED", "SENT", "ACKED", "PAUSED"];
 export const TIMEOUT_ESTOP_IDEMPOTENCY_PREFIX = "control-timeout-estop:";
 
+/** 动态超时最多延长到一年，避免历史脏 plan 的超大数值把 SQL 间隔计算打爆 */
+const MAX_EFFECTIVE_TIMEOUT_MIN = 365 * 24 * 60;
+
 /** 指令来源 */
 export type ControlOrigin = "MANUAL" | "EVENT";
 
@@ -194,7 +197,7 @@ export function effectiveTimeoutMin(command: ControlCommand, timeoutMin: number)
   const plan = command.parameters.plan;
   const duration = plan && typeof plan === "object" ? (plan as Record<string, unknown>).totalDurationMin : undefined;
   return typeof duration === "number" && Number.isFinite(duration) && duration > 0
-    ? Math.max(base, Math.ceil(duration + 1))
+    ? Math.min(MAX_EFFECTIVE_TIMEOUT_MIN, Math.max(base, Math.ceil(duration + 1)))
     : base;
 }
 
@@ -220,7 +223,47 @@ const COLUMNS =
   "id, tenant_id, device_id, plot_code, operator_id, confirmed_at, type, parameters, status, origin, source_event_id, idempotency_key, reason, scheduled_at, sent_at, acked_at, paused_at, resumed_at, finished_at, receipt_message, result_json, version, created_at";
 
 function overdueThresholdSql(param: string): string {
-  return `GREATEST(CEIL(${param}::numeric), CEIL(COALESCE(CASE WHEN jsonb_typeof(parameters->'plan'->'totalDurationMin') = 'number' THEN (parameters->'plan'->>'totalDurationMin')::numeric ELSE 0 END, 0) + 1), 1)::int`;
+  // 保留 numeric 精度并在传入 make_interval 前封顶，不把大作业时长窄化成 int。
+  return `LEAST(GREATEST(CEIL(${param}::numeric), CEIL(COALESCE(CASE WHEN jsonb_typeof(parameters->'plan'->'totalDurationMin') = 'number' THEN (parameters->'plan'->>'totalDurationMin')::numeric ELSE 0 END, 0) + 1), 1), ${MAX_EFFECTIVE_TIMEOUT_MIN})`;
+}
+
+/** SQL 回执时序围栏；与内存 transitionTimingAllowed 使用同一套 sent/acked/paused/resumed 口径 */
+function receiptTimingFenceSql(): string {
+  return `AND ($4 <> 'ACKED' OR sent_at IS NULL OR $5::timestamptz >= sent_at)
+    AND ($4 NOT IN ('DONE', 'FAILED', 'CANCELLED') OR ((sent_at IS NULL OR $5::timestamptz >= sent_at) AND (acked_at IS NULL OR $5::timestamptz >= acked_at)))
+    AND ($4 <> 'PAUSED' OR ((sent_at IS NULL OR $5::timestamptz >= sent_at) AND (acked_at IS NULL OR $5::timestamptz >= acked_at)))
+    AND ($4 <> 'ACKED' OR status <> 'PAUSED' OR paused_at IS NULL OR $5::timestamptz >= paused_at)`;
+}
+
+/** 内存回执时序围栏：显式校验本次写入后的完整时序，避免 SQL 撞 CHECK 而内存放行 */
+function transitionTimingAllowed(row: ControlCommand, transition: CommandTransition): boolean {
+  const atMs = Date.parse(transition.at);
+  if (!Number.isFinite(atMs)) return false;
+  const sentMs = row.sentAt === undefined ? NaN : Date.parse(row.sentAt);
+  const ackedMs = row.ackedAt === undefined ? NaN : Date.parse(row.ackedAt);
+  const pausedMs = row.pausedAt === undefined ? NaN : Date.parse(row.pausedAt);
+  if (transition.status === "ACKED" && Number.isFinite(sentMs) && atMs < sentMs) return false;
+  if (transition.status === "ACKED" && row.status === "PAUSED" && Number.isFinite(pausedMs) && atMs < pausedMs) return false;
+  if (transition.status === "PAUSED" && ((Number.isFinite(sentMs) && atMs < sentMs) || (Number.isFinite(ackedMs) && atMs < ackedMs))) return false;
+  if (["DONE", "FAILED", "CANCELLED"].includes(transition.status)
+    && ((Number.isFinite(sentMs) && atMs < sentMs) || (Number.isFinite(ackedMs) && atMs < ackedMs))) return false;
+  return true;
+}
+
+/** 急停收口逐行取服务端时间与既有回执时间的较晚者，绝不能倒写历史 at */
+function safeFinishedAt(row: ControlCommand, at: string): string {
+  const atMs = Date.parse(at);
+  if (!Number.isFinite(atMs)) throw new Error("安全收口时间必须为合法 ISO 时间");
+  const previous = [row.sentAt, row.ackedAt, row.pausedAt, row.resumedAt]
+    .filter((value): value is string => value !== undefined)
+    .map((value) => Date.parse(value))
+    .filter((value) => Number.isFinite(value));
+  return new Date(Math.max(atMs, ...previous)).toISOString();
+}
+
+/** 未来才到点的指令尚未生效：不能下发，也不能作为安全指令参与互锁或急停代际围栏 */
+function isCommandDue(command: ControlCommand, nowMs: number): boolean {
+  return command.scheduledAt === undefined || Date.parse(command.scheduledAt) <= nowMs;
 }
 
 function toRecord(row: Record<string, unknown>): ControlCommand {
@@ -382,6 +425,7 @@ export class SqlControlCommandRepository implements ControlCommandRepository {
                 SELECT latest.id FROM control_commands AS latest
                  WHERE latest.tenant_id = command.tenant_id AND latest.device_id = command.device_id
                    AND latest.type IN ('ESTOP', 'POWER_OFF') AND latest.status <> 'CANCELLED'
+                   AND (latest.scheduled_at IS NULL OR latest.scheduled_at <= clock_timestamp())
                  ORDER BY latest.created_at DESC, latest.id DESC LIMIT 1
               ) AND (
                 command.status IN ('QUEUED', 'SENT', 'ACKED', 'PAUSED', 'FAILED')
@@ -412,6 +456,7 @@ export class SqlControlCommandRepository implements ControlCommandRepository {
               SELECT latest.id FROM control_commands AS latest
                WHERE latest.tenant_id = control_commands.tenant_id AND latest.device_id = control_commands.device_id
                  AND latest.type IN ('ESTOP', 'POWER_OFF') AND latest.status <> 'CANCELLED'
+                 AND (latest.scheduled_at IS NULL OR latest.scheduled_at <= clock_timestamp())
                ORDER BY latest.created_at DESC, latest.id DESC LIMIT 1
             )
               AND (safety.finished_at IS NULL OR control_commands.created_at <= safety.finished_at
@@ -430,6 +475,8 @@ export class SqlControlCommandRepository implements ControlCommandRepository {
               receipt_message = COALESCE($6::text, receipt_message),
               result_json = COALESCE($7::jsonb, result_json)
         WHERE tenant_id = $1 AND id = $2 AND version = $3
+          AND ($4 <> 'SENT' OR scheduled_at IS NULL OR scheduled_at <= clock_timestamp())
+          ${receiptTimingFenceSql()}
         ${emergencyFence}
         RETURNING ${COLUMNS}`,
       tenantId,
@@ -489,7 +536,8 @@ export class SqlControlCommandRepository implements ControlCommandRepository {
     const executor = tx ?? this.client;
     const rows = await executor.$queryRawUnsafe<Array<Record<string, unknown>>>(
       `UPDATE control_commands
-          SET status = 'FAILED', version = version + 1, finished_at = $4::timestamptz, receipt_message = $5::text
+          SET status = 'FAILED', version = version + 1,
+              finished_at = GREATEST($4::timestamptz, sent_at, acked_at, paused_at, resumed_at), receipt_message = $5::text
         WHERE tenant_id = $1 AND device_id = $2 AND id <> $3
           AND type IN ('SEEDING', 'IRRIGATION', 'WEEDING', 'FERTILIZATION', 'TOOL_SWITCH', 'RETURN_HOME', 'TILLAGE')
           AND status IN ('QUEUED', 'SENT', 'ACKED', 'PAUSED')
@@ -612,7 +660,8 @@ export class InMemoryControlCommandRepository implements ControlCommandRepositor
     const latestSafetyStop = this.rows
       .filter((row) => row.tenantId === tenantId && row.deviceId === deviceId
         && (row.type === "ESTOP" || row.type === "POWER_OFF")
-        && row.status !== "CANCELLED")
+        && row.status !== "CANCELLED"
+        && isCommandDue(row, Date.now()))
       .sort((left, right) => left.createdAt.localeCompare(right.createdAt) || left.id.localeCompare(right.id))
       .at(-1);
     return latestSafetyStop !== undefined
@@ -628,7 +677,8 @@ export class InMemoryControlCommandRepository implements ControlCommandRepositor
         && safety.deviceId === row.deviceId
         && safety.id !== row.id
         && (safety.type === "ESTOP" || safety.type === "POWER_OFF")
-        && safety.status !== "CANCELLED")
+        && safety.status !== "CANCELLED"
+        && isCommandDue(safety, Date.now()))
       .sort((left, right) => left.createdAt.localeCompare(right.createdAt) || left.id.localeCompare(right.id))
       .at(-1);
     return latestSafetyStop !== undefined
@@ -639,6 +689,8 @@ export class InMemoryControlCommandRepository implements ControlCommandRepositor
 
   private transitionAllowed(row: ControlCommand | undefined, transition: CommandTransition): row is ControlCommand {
     if (!row || row.version !== transition.version || !canTransition(row.status, transition.status)) return false;
+    if (transition.status === "SENT" && !isCommandDue(row, Date.now())) return false;
+    if (!transitionTimingAllowed(row, transition)) return false;
     const fencedType = isJobCommandType(row.type) || row.type === "PAUSE" || row.type === "RESUME";
     return !fencedType || transition.status === "FAILED" || transition.status === "CANCELLED" || !this.emergencyOverlaps(row);
   }
@@ -698,7 +750,7 @@ export class InMemoryControlCommandRepository implements ControlCommandRepositor
     for (const row of failed) {
       row.status = "FAILED";
       row.version += 1;
-      row.finishedAt = at;
+      row.finishedAt = safeFinishedAt(row, at);
       row.receiptMessage = message;
     }
     return failed.map((row) => structuredClone(row));

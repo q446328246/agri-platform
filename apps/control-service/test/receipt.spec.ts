@@ -1,9 +1,11 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Server } from "node:http";
 
 import { PgClientAdapter } from "@agri/db";
 
 import { createControlHttpServer } from "../src/http.js";
+import { InMemoryControlAuthorizationRepository } from "../src/authorization.repository.js";
+import type { ControlAuthorization } from "../src/authorization.repository.js";
 import { InMemoryControlCommandRepository, SqlControlCommandRepository, canTransition, effectiveTimeoutMin, pendingMinutesOf } from "../src/control.repository.js";
 import type { ControlCommand } from "../src/control.repository.js";
 
@@ -28,6 +30,7 @@ async function start(server: Server): Promise<string> {
 }
 
 afterEach(async () => {
+  vi.unstubAllEnvs();
   await Promise.all(
     servers.splice(0).map((server) => new Promise<void>((resolve, reject) => server.close((error) => (error ? reject(error) : resolve())))),
   );
@@ -123,6 +126,38 @@ describe("指令仓储跃迁", () => {
     expect((await repository.find(TENANT, "cmd-1"))?.status).toBe("DONE");
     // 终态之后的任何跃迁都被拒
     expect(await repository.transition(TENANT, { id: "cmd-1", status: "FAILED", at: "2026-11-12T00:06:00.000Z", version: 3 })).toBeNull();
+  });
+
+  it("内存仓储与 SQL CHECK 一致：拒绝倒写的接收、暂停、恢复与结单时刻", async () => {
+    const repository = new InMemoryControlCommandRepository([command()]);
+    expect(await repository.transition(TENANT, { id: "cmd-1", status: "SENT", at: "2026-11-12T00:10:00.000Z", version: 1 })).not.toBeNull();
+    expect(await repository.transition(TENANT, { id: "cmd-1", status: "ACKED", at: "2026-11-12T00:09:00.000Z", version: 2 })).toBeNull();
+    expect(await repository.transition(TENANT, { id: "cmd-1", status: "DONE", at: "2026-11-12T00:09:00.000Z", version: 2 })).toBeNull();
+    expect(await repository.transition(TENANT, { id: "cmd-1", status: "ACKED", at: "2026-11-12T00:11:00.000Z", version: 2 })).not.toBeNull();
+    expect(await repository.transition(TENANT, { id: "cmd-1", status: "PAUSED", at: "2026-11-12T00:10:00.000Z", version: 3 })).toBeNull();
+    expect(await repository.transition(TENANT, { id: "cmd-1", status: "PAUSED", at: "2026-11-12T00:12:00.000Z", version: 3 })).not.toBeNull();
+    expect(await repository.transition(TENANT, { id: "cmd-1", status: "ACKED", at: "2026-11-12T00:11:00.000Z", version: 4 })).toBeNull();
+    expect(await repository.transition(TENANT, { id: "cmd-1", status: "DONE", at: "2026-11-12T00:10:00.000Z", version: 4 })).toBeNull();
+    expect(await repository.transition(TENANT, { id: "cmd-1", status: "DONE", at: "2026-11-12T00:13:00.000Z", version: 4 })).not.toBeNull();
+  });
+
+  it("未来急停/断电不参与安全围栏，未来排程指令也不能原子进入 SENT", async () => {
+    const now = Date.now();
+    const repository = new InMemoryControlCommandRepository([
+      command({ id: "job-future-stop", type: "SEEDING", status: "SENT", version: 2, sentAt: new Date(now - 60_000).toISOString() }),
+      command({ id: "future-estop", type: "ESTOP", status: "QUEUED", scheduledAt: new Date(now + 60 * 60_000).toISOString() }),
+      command({ id: "future-power-off", type: "POWER_OFF", status: "QUEUED", scheduledAt: new Date(now + 60 * 60_000).toISOString() }),
+    ]);
+    expect(await repository.hasActiveJob(TENANT, "device-fert-001", "job-future-stop")).toBe(false);
+    expect(await repository.transition(TENANT, {
+      id: "job-future-stop", status: "DONE", at: new Date(now).toISOString(), version: 2,
+    })).not.toBeNull();
+    expect(await repository.transition(TENANT, {
+      id: "future-estop", status: "SENT", at: new Date(now).toISOString(), version: 1,
+    })).toBeNull();
+    expect(await repository.transition(TENANT, {
+      id: "future-power-off", status: "SENT", at: new Date(now).toISOString(), version: 1,
+    })).toBeNull();
   });
 
   it("急停代际拒绝旧作业与旧恢复指令的迟到推进，并保持设备互锁", async () => {
@@ -288,12 +323,71 @@ describe("设备通道：下发确认与执行回执", () => {
     expect(list.items[0]).toMatchObject({ id: created.id, status: "DONE", version: 4 });
   });
 
+  it("未来定时指令在 HTTP 与仓储两层都不能提前进入 SENT", async () => {
+    const repository = new InMemoryControlCommandRepository([
+      command({ id: "cmd-future-dispatch", scheduledAt: new Date(Date.now() + 60 * 60_000).toISOString() }),
+    ]);
+    const base = await start(createControlHttpServer(repository));
+    const response = await postJson(base, "/api/v1/control/device/dispatch", { commandId: "cmd-future-dispatch" });
+    expect(response.status).toBe(409);
+    expect((await response.json() as { message: string }).message).toContain("尚未到执行时间");
+    expect((await repository.find(TENANT, "cmd-future-dispatch"))?.status).toBe("QUEUED");
+  });
+
+  it("PAUSE/RESUME 下发前重新校验目标当前状态，失效联动不入队", async () => {
+    const repository = new InMemoryControlCommandRepository([
+      command({ id: "job-done", status: "DONE", version: 3, finishedAt: new Date().toISOString() }),
+      command({ id: "pause-stale", type: "PAUSE", parameters: { targetCommandId: "job-done" } }),
+      command({ id: "job-running", status: "ACKED", version: 3, ackedAt: new Date().toISOString() }),
+      command({ id: "resume-stale", type: "RESUME", parameters: { targetCommandId: "job-running" } }),
+    ]);
+    const base = await start(createControlHttpServer(repository));
+    for (const commandId of ["pause-stale", "resume-stale"]) {
+      const response = await postJson(base, "/api/v1/control/device/dispatch", { commandId });
+      expect(response.status).toBe(409);
+      expect((await response.json() as { message: string }).message).toContain("目标指令当前状态");
+      expect((await repository.find(TENANT, commandId))?.status).toBe("QUEUED");
+    }
+  });
+
+  it("建单按 scheduledAt 校验授权，下发时按当前时间重新校验", async () => {
+    const now = Date.now();
+    const authorizations = new InMemoryControlAuthorizationRepository([{
+      id: "auth-window", tenantId: TENANT, deviceId: "device-auth", plotCode: "P-1",
+      validFrom: new Date(now - 60 * 60_000).toISOString(), validTo: new Date(now + 30 * 60_000).toISOString(),
+      createdBy: "user-admin", createdAt: new Date(now).toISOString(),
+    } satisfies ControlAuthorization, {
+      id: "auth-other", tenantId: TENANT, deviceId: "device-other", plotCode: "P-2",
+      validFrom: new Date(now - 60 * 60_000).toISOString(), validTo: new Date(now + 60 * 60_000).toISOString(),
+      createdBy: "user-admin", createdAt: new Date(now).toISOString(),
+    } satisfies ControlAuthorization]);
+    const covers = vi.spyOn(authorizations, "covers");
+    const base = await start(createControlHttpServer(new InMemoryControlCommandRepository(), { authorizations }));
+    const scheduledAt = new Date(now + 60 * 60_000).toISOString();
+
+    const outsideWindow = await postJson(base, "/api/v1/control/commands", {
+      deviceId: "device-auth", plotCode: "P-1", type: "IRRIGATION", parameters: {}, scheduledAt,
+    }, CONFIRM);
+    expect(outsideWindow.status).toBe(403);
+    expect(covers).toHaveBeenLastCalledWith(TENANT, "device-auth", "P-1", scheduledAt);
+
+    const created = await dataOf(await postJson(base, "/api/v1/control/commands", {
+      deviceId: "device-auth", plotCode: "P-1", type: "IRRIGATION", parameters: {},
+    }, CONFIRM));
+    expect(created.status).toBe("QUEUED");
+    await authorizations.remove(TENANT, "auth-window");
+    const dispatched = await postJson(base, "/api/v1/control/device/dispatch", { commandId: created.id });
+    expect(dispatched.status).toBe(403);
+    expect((await dispatched.json() as { message: string }).message).toContain("当前时刻没有有效授权");
+  });
+
   it("MQTT 恢复只允许重发 SENT，不重发已暂停或终态指令", async () => {
     const repository = new InMemoryControlCommandRepository([
       command({ id: "cmd-sent", status: "SENT", version: 2, sentAt: "2026-11-12T00:01:00.000Z" }),
       command({ id: "cmd-acked", status: "ACKED", version: 3, sentAt: "2026-11-12T00:01:00.000Z", ackedAt: "2026-11-12T00:02:00.000Z" }),
       command({ id: "cmd-paused", status: "PAUSED", version: 3, sentAt: "2026-11-12T00:01:00.000Z", ackedAt: "2026-11-12T00:02:00.000Z" }),
       command({ id: "cmd-done", status: "DONE", version: 4, finishedAt: "2026-11-12T00:03:00.000Z" }),
+      command({ id: "cmd-failed", status: "FAILED", version: 2, finishedAt: "2026-11-12T00:03:00.000Z" }),
       command({ id: "cmd-cancelled", status: "CANCELLED", version: 2, finishedAt: "2026-11-12T00:03:00.000Z" }),
     ]);
     const base = await start(createControlHttpServer(repository));
@@ -303,6 +397,7 @@ describe("设备通道：下发确认与执行回执", () => {
       ["cmd-acked", false],
       ["cmd-paused", false],
       ["cmd-done", false],
+      ["cmd-failed", false],
       ["cmd-cancelled", false],
     ] as const) {
       const response = await postJson(base, "/api/v1/control/device/dispatch", { commandId: id, deviceId: "device-fert-001", requireQueued: true });
@@ -532,6 +627,28 @@ describe("设备通道：下发确认与执行回执", () => {
     expect(await repository.hasActiveJob(TENANT, "device-fert-001")).toBe(false);
   });
 
+  it("急停历史 at 只记本体，安全收口使用服务端接收时间避免倒写作业回执", async () => {
+    const now = Date.now();
+    const historicalAt = new Date(now - 10 * 60_000).toISOString();
+    const laterJobAck = new Date(now - 5 * 60_000).toISOString();
+    const repository = new InMemoryControlCommandRepository([
+      command({ id: "job-history-stop", type: "SEEDING", status: "ACKED", version: 3, ackedAt: laterJobAck }),
+      command({ id: "history-stop", type: "ESTOP", status: "SENT", version: 2, sentAt: new Date(now - 20 * 60_000).toISOString() }),
+    ]);
+    const base = await start(createControlHttpServer(repository));
+    const receivedAfter = Date.now();
+
+    const response = await postJson(base, "/api/v1/control/device/receipt", {
+      commandId: "history-stop", status: "DONE", at: historicalAt, result: { confirmed: true },
+    });
+    expect(response.status).toBe(200);
+    expect((await repository.find(TENANT, "history-stop"))?.finishedAt).toBe(historicalAt);
+    const failedJob = await repository.find(TENANT, "job-history-stop");
+    expect(failedJob?.status).toBe("FAILED");
+    expect(Date.parse(failedJob!.finishedAt!)).toBeGreaterThanOrEqual(Date.parse(laterJobAck));
+    expect(Date.parse(failedJob!.finishedAt!)).toBeGreaterThanOrEqual(receivedAfter);
+  });
+
   it("下发与回执校验指令设备归属，越权设备不能推进状态", async () => {
     const repository = new InMemoryControlCommandRepository([command(), command({ id: "cmd-sent", status: "SENT", version: 2, sentAt: "2026-11-12T00:01:00.000Z" })]);
     const base = await start(createControlHttpServer(repository));
@@ -563,6 +680,25 @@ describe("设备通道：下发确认与执行回执", () => {
     expect((await dataOf(await getJson(base, "/api/v1/control/commands", { "x-tenant-id": "tenant-a" }))).total).toBe(1);
     expect((await postJson(base, "/api/v1/control/device/dispatch", { commandId: created.id }, { "x-tenant-id": "tenant-b" })).status).toBe(404);
     expect((await postJson(base, "/api/v1/control/device/dispatch", { commandId: created.id }, { "x-tenant-id": "tenant-a" })).status).toBe(200);
+  });
+
+  it("设备回调按凭证租户隔离且必须声明匹配设备", async () => {
+    vi.stubEnv("DEVICE_CALLBACK_TOKEN", "");
+    vi.stubEnv("DEVICE_CALLBACK_TOKENS", JSON.stringify({ "tenant-a": "device-a-secret", "tenant-b": "device-b-secret" }));
+    const repository = new InMemoryControlCommandRepository([
+      command({ id: "cmd-a", tenantId: "tenant-a" }),
+      command({ id: "cmd-a", tenantId: "tenant-b" }),
+    ]);
+    const base = await start(createControlHttpServer(repository));
+    const headers = { "x-device-token": "device-a-secret", "x-tenant-id": "tenant-a" };
+
+    expect((await postJson(base, "/api/v1/control/device/dispatch", { commandId: "cmd-a" }, headers)).status).toBe(400);
+    expect((await postJson(base, "/api/v1/control/device/dispatch", { commandId: "cmd-a", deviceId: "device-fert-001" }, { ...headers, "x-tenant-id": "tenant-b" })).status).toBe(403);
+    expect((await postJson(base, "/api/v1/control/device/dispatch", { commandId: "cmd-a", deviceId: "device-other" }, headers)).status).toBe(409);
+    expect((await postJson(base, "/api/v1/control/device/dispatch", { commandId: "cmd-a", deviceId: "device-fert-001" }, headers)).status).toBe(200);
+    expect((await postJson(base, "/api/v1/control/device/receipt", { commandId: "cmd-a", deviceId: "device-fert-001", status: "ACKED", message: "已接收" }, headers)).status).toBe(200);
+    expect((await repository.find("tenant-a", "cmd-a"))?.status).toBe("ACKED");
+    expect((await repository.find("tenant-b", "cmd-a"))?.status).toBe("QUEUED");
   });
 
   it("报文校验：未知指令 404，SENT 不是回执状态，FAILED 必须带原因，at 必须可解析", async () => {
@@ -597,6 +733,19 @@ describe("设备通道：下发确认与执行回执", () => {
     expect(badResult.status).toBe(400);
 
     expect((await dataOf(await postJson(base, "/api/v1/control/device/receipt", { commandId: created.id, status: "ACKED" }))).status).toBe("ACKED");
+  });
+
+  it("回执时刻超过服务端允许时钟偏差时拒绝，指令不推进", async () => {
+    const repository = new InMemoryControlCommandRepository([
+      command({ id: "cmd-future-receipt", status: "SENT", version: 2, sentAt: new Date(Date.now() - 60_000).toISOString() }),
+    ]);
+    const base = await start(createControlHttpServer(repository, { receiptClockSkewMs: 1_000 }));
+    const response = await postJson(base, "/api/v1/control/device/receipt", {
+      commandId: "cmd-future-receipt", status: "ACKED", at: new Date(Date.now() + 10 * 60_000).toISOString(),
+    });
+    expect(response.status).toBe(400);
+    expect((await response.json() as { message: string }).message).toContain("允许时钟偏差");
+    expect((await repository.find(TENANT, "cmd-future-receipt"))).toMatchObject({ status: "SENT", version: 2 });
   });
 
   it("回执时刻不许倒流：早于上一次状态推进一律 400，指令留在原状态", async () => {

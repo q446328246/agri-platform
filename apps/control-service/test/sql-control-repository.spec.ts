@@ -17,6 +17,43 @@ function command(id: string, tenantId: string, overrides: Partial<ControlCommand
   };
 }
 
+describe("SqlControlCommandRepository 原子围栏 SQL", () => {
+  it("下发、回执、安全代际与超时阈值都在 SQL 层收紧", async () => {
+    const queries: Array<{ sql: string; params: unknown[] }> = [];
+    const client = {
+      async $queryRawUnsafe(sql: string, ...params: unknown[]) {
+        queries.push({ sql, params });
+        if (sql.startsWith("SELECT id, status, type, device_id, created_at")) {
+          return [{ id: "job-sql-fence", status: "SENT", type: "SEEDING", device_id: "device-sql-fence", created_at: new Date() }];
+        }
+        return [];
+      },
+    };
+    const repository = new SqlControlCommandRepository(client as never);
+    expect(await repository.transition("tenant-sql-fence", {
+      id: "job-sql-fence", status: "DONE", at: new Date().toISOString(), version: 2,
+    })).toBeNull();
+
+    const transitionSql = queries.find((item) => item.sql.includes("UPDATE control_commands"))?.sql ?? "";
+    expect(transitionSql).toContain("scheduled_at <= clock_timestamp()");
+    expect(transitionSql).toContain("$4 <> 'ACKED' OR sent_at IS NULL");
+    expect(transitionSql).toContain("$4 NOT IN ('DONE', 'FAILED', 'CANCELLED')");
+    expect(transitionSql).toContain("$4 <> 'PAUSED'");
+    expect(transitionSql).toContain("latest.scheduled_at <= clock_timestamp()");
+
+    await repository.hasActiveJob("tenant-sql-fence", "device-sql-fence");
+    expect(queries.some((item) => item.sql.includes("SELECT EXISTS") && item.sql.includes("latest.scheduled_at <= clock_timestamp()"))).toBe(true);
+
+    await repository.failActiveJobs("tenant-sql-fence", "device-sql-fence", "stop", new Date(Date.now() - 60_000).toISOString(), "安全收口");
+    expect(queries.some((item) => item.sql.includes("finished_at = GREATEST($4::timestamptz, sent_at, acked_at, paused_at, resumed_at)"))).toBe(true);
+
+    await repository.listOverdue(15, Date.now(), 10);
+    const overdueSql = queries.find((item) => item.sql.includes("make_interval"))?.sql ?? "";
+    expect(overdueSql).not.toContain(")::int");
+    expect(overdueSql).toContain("LEAST(GREATEST");
+  });
+});
+
 describe.runIf(databaseUrl)("SqlControlCommandRepository 互锁与动态超时（真实库）", () => {
   it("数据库拒绝同设备第二条在途作业，长作业不被通用阈值提前收口", async () => {
     const client = PgClientAdapter.fromUrl(databaseUrl as string);
@@ -82,6 +119,43 @@ describe.runIf(databaseUrl)("SqlControlCommandRepository 互锁与动态超时�
       const future = await repository.listOverdue(15.2, nowMs + 6 * MINUTE + 30_000, 50);
       expect(future.map((item) => item.id)).toContain(injectedDue.id);
       expect(future.map((item) => item.id)).not.toContain(notDue.id);
+    } finally {
+      await client.$executeRawUnsafe("DELETE FROM control_commands WHERE tenant_id = $1", tenantId);
+      await client.$disconnect();
+    }
+  });
+
+  it("未来排程不下发且不参与安全围栏，回执历史时间不破坏安全收口", async () => {
+    const client = PgClientAdapter.fromUrl(databaseUrl as string);
+    await client.$connect();
+    const repository = new SqlControlCommandRepository(client);
+    const tenantId = "tenant-smoke-control-schedule";
+    const suffix = `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+    const deviceId = `device-schedule-${suffix}`;
+    const now = Date.now();
+    try {
+      const future = command(`future-${suffix}`, tenantId, {
+        deviceId,
+        type: "ESTOP",
+        scheduledAt: new Date(now + 60 * MINUTE).toISOString(),
+      });
+      const job = command(`job-${suffix}`, tenantId, { deviceId });
+      expect(await repository.create(future)).not.toBeNull();
+      expect(await repository.transition(tenantId, { id: future.id, version: 1, status: "SENT", at: new Date(now).toISOString() })).toBeNull();
+      expect(await repository.create(job)).not.toBeNull();
+      expect(await repository.transition(tenantId, { id: job.id, version: 1, status: "SENT", at: new Date(now - 2 * MINUTE).toISOString() })).not.toBeNull();
+      expect(await repository.hasActiveJob(tenantId, deviceId)).toBe(true);
+
+      const historicalStop = new Date(now - 10 * MINUTE).toISOString();
+      const failed = await repository.failActiveJobs(tenantId, deviceId, future.id, historicalStop, "安全收口");
+      expect(failed.map((item) => item.id)).toEqual([job.id]);
+      expect(Date.parse(failed[0]!.finishedAt!)).toBeGreaterThanOrEqual(now - 2 * MINUTE);
+
+      const timingJob = command(`timing-${suffix}`, tenantId, { deviceId: `device-timing-${suffix}` });
+      expect(await repository.create(timingJob)).not.toBeNull();
+      expect(await repository.transition(tenantId, { id: timingJob.id, version: 1, status: "SENT", at: new Date(now - 3 * MINUTE).toISOString() })).not.toBeNull();
+      const invalid = await repository.transition(tenantId, { id: timingJob.id, version: 2, status: "ACKED", at: new Date(now - 4 * MINUTE).toISOString() });
+      expect(invalid).toBeNull();
     } finally {
       await client.$executeRawUnsafe("DELETE FROM control_commands WHERE tenant_id = $1", tenantId);
       await client.$disconnect();

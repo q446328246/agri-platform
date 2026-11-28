@@ -13,7 +13,7 @@ import {
 import type { EventLogStore } from "@agri/mq";
 
 import type { ControlCommand, ControlCommandRepository, ControlCommandType } from "./control.repository.js";
-import { executionPlanOf } from "./command-spec.js";
+import { executionPlanOf, validateCommandParameters } from "./command-spec.js";
 import type { IrrigationZone } from "./command-spec.js";
 
 /**
@@ -72,9 +72,13 @@ function buildCommand(
   reason: string,
   parameters: Record<string, unknown>,
   deviceId: string,
+  scheduledAt?: string,
+  createdAt: string = new Date().toISOString(),
 ): ControlCommand {
   const plotCode = requireParcelId((event.payload as { parcelId?: unknown }).parcelId);
   if (typeof event.eventId !== "string" || !event.eventId.trim()) throw new Error("自动控制事件 eventId 不能为空");
+  const parameterErrors = validateCommandParameters(type, parameters);
+  if (parameterErrors.length > 0) throw new Error(`自动控制指令参数非法：${parameterErrors.join("；")}`);
   // 事件消费不走 HTTP 入队，包络必须在这里用同一个 executionPlanOf 现算，
   // 否则现场网关取不到 plan，自动指令一律被判「不知道开多久」而拒执行
   const plan = executionPlanOf(type, parameters);
@@ -92,8 +96,10 @@ function buildCommand(
     origin: "EVENT",
     sourceEventId: event.eventId,
     reason,
+    ...(scheduledAt === undefined ? {} : { scheduledAt }),
     version: 1,
-    createdAt: event.occurredAt,
+    // 消费时间用于在途与超时口径；事件发生时间只留在事件日志，不能把补消费事件伪装成当时入队。
+    createdAt,
   };
 }
 
@@ -153,15 +159,15 @@ export class ControlCommandConsumer {
      * 缺省回落 auto-* 伪设备（仅供未装配解析器的旧路径，平台部署必须注入，
      * 否则自动指令没有领取方，永远停在 QUEUED 直到超时收口）。
      */
-    private readonly resolveDevices?: (plotCode: string, commandType: ControlCommandType) => Promise<Array<{ id: string }>>,
+    private readonly resolveDevices?: (plotCode: string, commandType: ControlCommandType, tenantId: string) => Promise<Array<{ id: string }>>,
     /** 自动指令跳过建单的原因回调（如地块没有可执行设备），缺省静默 */
     private readonly onSkip?: (reason: string) => void,
   ) {}
 
-  /** 解析目标设备；未注入解析器时维持 auto-* 伪设备旧口径 */
-  private async devicesFor(commandType: ControlCommandType, plotCode: string): Promise<Array<{ id: string }>> {
+  /** 解析目标设备；事件租户必须透传给 IoT 查询，不能沿用进程默认租户 */
+  private async devicesFor(commandType: ControlCommandType, plotCode: string, tenantId: string): Promise<Array<{ id: string }>> {
     if (!this.resolveDevices) return [{ id: `auto-${plotCode}` }];
-    return this.resolveDevices(plotCode, commandType);
+    return this.resolveDevices(plotCode, commandType, tenantId);
   }
 
   /**
@@ -200,7 +206,7 @@ export class ControlCommandConsumer {
         : { zones }),
     };
     const reason = `土壤含水率 ${payload.value} 低于阈值 ${payload.threshold}，自动补灌`;
-    const devices = await this.devicesFor("IRRIGATION", payload.parcelId.trim());
+    const devices = await this.devicesFor("IRRIGATION", payload.parcelId.trim(), event.tenantId);
     if (devices.length === 0) {
       this.onSkip?.(`地块 ${payload.parcelId} 没有可执行补灌的水肥设备，自动补灌指令不建单`);
       return;
@@ -260,8 +266,15 @@ export class ControlCommandConsumer {
     });
     const type = COMMAND_BY_PLAN[payload.planType]!;
     const first = items[0]!;
+    const consumedAtMs = Date.now();
+    const scheduledAtMs = items.reduce((latest, item) => Math.max(latest, Date.parse(item.windowStart)), Number.NEGATIVE_INFINITY);
+    const windowEndMs = items.reduce((earliest, item) => Math.min(earliest, Date.parse(item.windowEnd)), Number.POSITIVE_INFINITY);
+    if (scheduledAtMs > windowEndMs) throw new Error("处方各明细没有共同可执行时间窗，不能生成自动指令");
+    if (consumedAtMs > windowEndMs) throw new Error("处方执行时间窗已过期，不能生成自动指令");
+    const scheduledAt = new Date(scheduledAtMs).toISOString();
+    const createdAt = new Date(consumedAtMs).toISOString();
     const execution = prescriptionExecution(payload, items, plotCode);
-    const devices = await this.devicesFor(type, plotCode);
+    const devices = await this.devicesFor(type, plotCode, event.tenantId);
     if (devices.length === 0) {
       this.onSkip?.(`地块 ${plotCode} 没有可执行${PLAN_LABELS[payload.planType]}的水肥设备，处方指令不建单`);
       return;
@@ -282,7 +295,7 @@ export class ControlCommandConsumer {
     // 逐设备建单：同一处方在多台水肥设备上各执行一份
     for (const device of devices) {
       await this.commands.create(
-        buildCommand(event, type, `${PLAN_LABELS[payload.planType]}处方下发：共 ${items.length} 项明细`, parameters, device.id),
+        buildCommand(event, type, `${PLAN_LABELS[payload.planType]}处方下发：共 ${items.length} 项明细`, parameters, device.id, scheduledAt, createdAt),
       );
     }
   }
@@ -299,7 +312,7 @@ export interface ControlConsumerOptions {
    * 自动指令目标设备解析：按地块取可执行该动作的真实水肥设备。
    * 平台部署必须注入；缺省回落 auto-* 伪设备（无领取方，仅保留旧路径兼容）。
    */
-  resolveDevices?: (plotCode: string, commandType: ControlCommandType) => Promise<Array<{ id: string }>>;
+  resolveDevices?: (plotCode: string, commandType: ControlCommandType, tenantId: string) => Promise<Array<{ id: string }>>;
   /** 自动指令跳过建单的原因回调（如地块没有可执行设备），缺省静默 */
   onSkip?: (reason: string) => void;
   /** 处理失败回调，缺省静默由下一轮重试 */

@@ -9,11 +9,6 @@ import { effectiveTimeoutMin, isCommandOverdue, pendingMinutesOf, TIMEOUT_ESTOP_
 import type { ControlCommand, ControlCommandRepository, OverdueCursor } from "./control.repository.js";
 
 const TIMEOUT_ESTOP_PREFIX = TIMEOUT_ESTOP_IDEMPOTENCY_PREFIX;
-const TRACTOR_STAGE_KEY = /^tractor:[^:]+:stage:[^:]+$/;
-
-function isTractorCommand(command: ControlCommand): boolean {
-  return command.idempotencyKey !== undefined && TRACTOR_STAGE_KEY.test(command.idempotencyKey);
-}
 
 function isTimeoutEstop(command: ControlCommand): boolean {
   return command.type === "ESTOP"
@@ -120,7 +115,10 @@ export class ControlReceiptSweeper {
       for (const command of candidates) {
         try {
           if (command.idempotencyKey?.startsWith(TIMEOUT_ESTOP_PREFIX) === true) continue;
-          const closed = isTractorCommand(command)
+          // 未下发只是排队，可直接失败；已经到设备的指令必须先急停并确认停车，不能把超时当成停机证据。
+          // 急停自身超时仍按失败收口，避免生成指向急停的递归急停。
+          const needsEmergencyStop = command.status !== "QUEUED" && command.type !== "ESTOP";
+          const closed = needsEmergencyStop
             ? await this.failAfterEmergencyStop(command, nowMs)
             : await this.fail(command, nowMs);
           if (closed) closedCount += 1;
@@ -154,7 +152,7 @@ export class ControlReceiptSweeper {
       version: 1,
       origin: "EVENT",
       idempotencyKey: key,
-      reason: `拖拉机指令 ${command.id} 回执超时，先急停并等待设备确认`,
+      reason: `指令 ${command.id} 回执超时，先急停并等待设备确认`,
       createdAt: new Date(nowMs).toISOString(),
     });
     const ensureEmergencyStop = async (key: string, tx?: Tx): Promise<{ stop: ControlCommand | null; created: boolean }> => {
