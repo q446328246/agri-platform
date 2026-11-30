@@ -297,7 +297,28 @@ describe("createMqttBroker", () => {
       method: "POST",
       headers: { "content-type": "application/json", "x-tenant-id": "tenant-demo", "x-device-token": "device-secret" },
     });
-    expect(requests[0]!.body).toMatchObject({ commandId: "cmd-1", status: "ACKED", message: "已写入启停线圈" });
+    expect(requests[0]!.body).toMatchObject({ deviceId: "DEV-001", commandId: "cmd-1", status: "ACKED", message: "已写入启停线圈" });
+  });
+
+  it("回执按主题设备注入台账 ID，拒绝冒用其他设备或未登记设备", async () => {
+    const { broker, requests, warnings, receive } = createHarness({
+      deviceToken: "device-secret",
+      resolveDeviceId: async (deviceNo) => deviceNo === "DEV-001" ? "device-internal" : null,
+    });
+    const ack = vi.fn();
+    broker.start();
+    receive("agri/tenant-demo/DEV-001/receipt", JSON.stringify({ commandId: "cmd-1", status: "ACKED" }), ack);
+
+    await vi.waitFor(() => expect(requests).toHaveLength(1));
+    expect(requests[0]!.body).toEqual({ commandId: "cmd-1", status: "ACKED", deviceId: "device-internal" });
+    await vi.waitFor(() => expect(ack).toHaveBeenCalledWith(0, 0));
+
+    receive("agri/tenant-demo/DEV-001/receipt", JSON.stringify({ commandId: "cmd-2", status: "ACKED", deviceId: "DEV-FORGED" }), ack);
+    receive("agri/tenant-demo/UNKNOWN/receipt", JSON.stringify({ commandId: "cmd-3", status: "ACKED" }), ack);
+    await vi.waitFor(() => expect(ack).toHaveBeenCalledTimes(3));
+    expect(requests).toHaveLength(1);
+    expect(warnings.some((entry) => entry.message.includes("deviceId 与主题设备不一致"))).toBe(true);
+    expect(warnings.some((entry) => entry.message.includes("未在台账登记"))).toBe(true);
   });
 
   it("回执缺 commandId/status 时跳过且不发请求", async () => {
@@ -364,7 +385,7 @@ describe("createMqttBroker", () => {
     expect(warnings.find((entry) => entry.message.includes("入站投递失败"))?.meta).toMatchObject({ topic: "agri/tenant-demo/DEV-001/telemetry" });
   });
 
-  it.each([400, 404, 409])("业务侧返回 %s 时确认入站消息并停止重试", async (status) => {
+  it.each([400, 404])("业务侧返回 %s 时确认入站消息并停止重试", async (status) => {
     const deliveries = new InMemoryMqttDeliveryRepository();
     const fetchImpl = (async () => new Response(null, { status })) as unknown as typeof fetch;
     const { broker, warnings, receive } = createHarness({ fetchImpl, deliveries, retryIntervalMs: 500 });
@@ -378,6 +399,24 @@ describe("createMqttBroker", () => {
       topic: "agri/tenant-demo/DEV-001/receipt",
       status,
     });
+    await broker.stop();
+  });
+
+  it("业务冲突 409 保留入站消息，重试成功后才确认", async () => {
+    let calls = 0;
+    const fetchImpl = (async () => {
+      calls += 1;
+      return new Response(null, { status: calls === 1 ? 409 : 201 });
+    }) as unknown as typeof fetch;
+    const { broker, receive } = createHarness({ fetchImpl, retryIntervalMs: 500 });
+    const ack = vi.fn();
+    broker.start();
+    receive("agri/tenant-demo/DEV-001/receipt", JSON.stringify({ commandId: "cmd-conflict", status: "ACKED" }), ack);
+
+    await vi.waitFor(() => expect(calls).toBe(1));
+    expect(ack).not.toHaveBeenCalled();
+    await vi.waitFor(() => expect(ack).toHaveBeenCalledWith(0, 0), { timeout: 3000 });
+    expect(calls).toBe(2);
     await broker.stop();
   });
 

@@ -143,7 +143,7 @@ export function createMqttBroker(options: MqttBrokerOptions = {}): MqttBroker {
     const task = (async () => {
       try {
         const status = await forward(delivery);
-        const rejected = [400, 404, 409].includes(status);
+        const rejected = [400, 404].includes(status);
         if (!rejected && (status < 200 || status >= 300)) throw new Error(`HTTP 返回 ${status}`);
         await deliveries.complete(delivery.id);
         completedDeliveryIds.add(delivery.id);
