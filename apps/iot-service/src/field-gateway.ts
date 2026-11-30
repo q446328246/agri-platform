@@ -39,6 +39,8 @@ export const DEFAULT_CONTROL_BASE_URL = "http://127.0.0.1:3008";
 /** 轮询间隔缺省值：现场阀门动作以分钟计，五秒一轮足够跟上，又不会把从站问爆 */
 export const DEFAULT_FIELD_GATEWAY_INTERVAL_MS = 5_000;
 
+/** control-service HTTP 调用超时，避免一台设备或服务挂起阻塞其它设备的急停 */
+export const DEFAULT_CONTROL_TIMEOUT_MS = 5_000;
 /** 回执 result 里作业量的键名按计量单位取，灌溉的立方米正是下游要的那个字段 */
 const METER_RESULT_KEY: Record<PlcMeter["unit"], string> = {
   "m³": "waterVolumeM3",
@@ -59,6 +61,7 @@ export interface FieldCommand {
   ackedAt?: string;
   pausedAt?: string;
   resumedAt?: string;
+  result?: Record<string, unknown>;
   createdAt: string;
 }
 
@@ -80,6 +83,8 @@ export interface FieldGatewayOptions {
   /** 设备回调共享凭证（DEVICE_CALLBACK_TOKEN）；未配置时按 control-service 的用户身份通道放行 */
   deviceToken?: string;
   intervalMs?: number;
+  /** control-service HTTP 超时（毫秒），缺省 5 秒 */
+  controlTimeoutMs?: number;
   /** HTTP 注入点，测试用；缺省取全局 fetch */
   fetchImpl?: typeof fetch;
   /** Modbus 客户端注入点，测试用 */
@@ -163,7 +168,7 @@ class PlcFieldClient implements FieldClientLike {
   }
 }
 
-/** 已写入但尚未结单的作业现场，只存在网关进程内；丢失后按「无基线」继续收口 */
+/** 执行现场状态；启动时间与计量基线同时写入 ACKED result，进程重启后可保守重建 */
 interface JobState {
   startedAtMs: number;
   /** 已累计的暂停时长；当前暂停区间单独记在 pausedAtMs */
@@ -171,6 +176,16 @@ interface JobState {
   pausedAtMs: number | null;
   /** 写入时刻的累计计数原始值，null 表示这台设备没有计量或网关重启后没赶上取基线 */
   baselineCounts: number | null;
+}
+
+type StopResolution = "FAILED" | "DONE" | "CONTINUE";
+
+interface StopIntent {
+  reason: string;
+  at: string;
+  resolution: StopResolution;
+  message?: string;
+  persisted: boolean;
 }
 
 interface ApiEnvelope<T> {
@@ -188,6 +203,7 @@ class ControlChannel {
     private readonly tenantId: string,
     deviceToken: string | undefined,
     fetchImpl?: typeof fetch,
+    private readonly timeoutMs = DEFAULT_CONTROL_TIMEOUT_MS,
   ) {
     this.fetchImpl = fetchImpl ?? fetch;
     this.headers = { "content-type": "application/json", "x-tenant-id": tenantId, ...(deviceToken ? { "x-device-token": deviceToken } : {}) };
@@ -197,7 +213,7 @@ class ControlChannel {
 
   private async call<T>(method: "GET" | "POST", path: string, body?: unknown): Promise<T> {
     const url = `${this.baseUrl.replace(/\/+$/, "")}${path}`;
-    const response = await this.fetchImpl(url, { method, headers: this.headers, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
+    const response = await this.fetchImpl(url, { method, headers: this.headers, signal: AbortSignal.timeout(this.timeoutMs), ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
     const payload = (await response.json().catch(() => null)) as ApiEnvelope<T> | null;
     if (!response.ok || !payload || payload.code !== "OK") {
       throw new Error(`控制服务 ${path} 失败：${response.status} ${payload?.message ?? "无响应体"}`);
@@ -210,13 +226,14 @@ class ControlChannel {
     return page.items;
   }
 
-  dispatch(commandId: string): Promise<unknown> {
-    return this.call("POST", "/api/v1/control/device/dispatch", { commandId });
+  dispatch(commandId: string, deviceId: string): Promise<unknown> {
+    return this.call("POST", "/api/v1/control/device/dispatch", { commandId, deviceId });
   }
 
-  receipt(commandId: string, status: "ACKED" | "DONE" | "FAILED", message: string, result?: Record<string, unknown>, at?: string): Promise<unknown> {
+  receipt(commandId: string, deviceId: string, status: "ACKED" | "DONE" | "FAILED", message: string, result?: Record<string, unknown>, at?: string): Promise<unknown> {
     return this.call("POST", "/api/v1/control/device/receipt", {
       commandId,
+      deviceId,
       status,
       message,
       ...(result === undefined ? {} : { result }),
@@ -237,6 +254,8 @@ function jobSpecOf(command: FieldCommand): JobSpec | undefined {
   };
   const durationMin = positive(parameters.durationMin) ?? positive(planRecord.totalDurationMin);
   const targetVolume = positive(planRecord.totalWaterVolume);
+  // 只给目标水量而没有硬时长上限的旧指令不得启动；已在途的旧指令由 execute 先停并确认。
+  if (durationMin === undefined && targetVolume !== undefined) return undefined;
   if (durationMin === undefined && targetVolume === undefined) return undefined;
   return {
     stopOnly: false,
@@ -259,17 +278,21 @@ export class FieldGateway {
   private readonly clients = new Map<string, FieldClientLike>();
   private readonly clientSignatures = new Map<string, string>();
   private readonly jobs = new Map<string, JobState>();
+  private readonly stopIntents = new Map<string, StopIntent>();
+  private readonly activeDevices = new Map<string, Promise<void>>();
   private timer: ReturnType<typeof setInterval> | null = null;
   private ticking = false;
 
   constructor(options: FieldGatewayOptions) {
     this.devices = options.devices;
     this.tenantId = options.tenantId?.trim() || process.env.TENANT_ID?.trim() || DEFAULT_TENANT;
+    const configuredTimeout = options.controlTimeoutMs ?? Number(process.env.CONTROL_HTTP_TIMEOUT_MS ?? DEFAULT_CONTROL_TIMEOUT_MS);
     this.channel = new ControlChannel(
       options.controlBaseUrl?.trim() || process.env.CONTROL_SERVICE_URL?.trim() || DEFAULT_CONTROL_BASE_URL,
       this.tenantId,
       options.deviceToken ?? process.env.DEVICE_CALLBACK_TOKEN,
       options.fetchImpl,
+      Number.isFinite(configuredTimeout) && configuredTimeout > 0 ? configuredTimeout : DEFAULT_CONTROL_TIMEOUT_MS,
     );
     this.intervalMs = Math.max(500, Number(options.intervalMs ?? process.env.FIELD_GATEWAY_INTERVAL_MS ?? DEFAULT_FIELD_GATEWAY_INTERVAL_MS) || DEFAULT_FIELD_GATEWAY_INTERVAL_MS);
     this.clientFor =
@@ -292,6 +315,7 @@ export class FieldGateway {
   async stop(): Promise<void> {
     if (this.timer) clearInterval(this.timer);
     this.timer = null;
+    await Promise.allSettled([...this.activeDevices.values()]);
     await this.closeClients();
   }
 
@@ -379,114 +403,179 @@ export class FieldGateway {
     this.ticking = true;
     try {
       const devices = await this.devices.list(this.tenantId, { protocols: fieldGatewayProtocols() });
-      for (const device of devices) {
-        try {
-          const commands = await this.channel.pending(device.id);
-          if (commands.length === 0) continue;
-          for (const command of commands) {
-            let client: FieldClientLike | undefined;
-            try {
-              const context = await this.context(device);
-              client = context.client;
-              await this.execute(device, context.client, context.profile, command, commands);
-            } catch (error) {
-              await client?.close().catch(() => undefined);
-              this.clients.delete(device.id);
-              this.clientSignatures.delete(device.id);
-              this.onError(device, command, error instanceof Error ? error : new Error(String(error)));
-            }
-          }
-        } catch (error) {
-          this.onError(device, { id: "", deviceId: device.id, type: "", status: "QUEUED", parameters: {}, createdAt: "" }, error instanceof Error ? error : new Error(String(error)));
-        }
-      }
+      await Promise.all(devices.map((device) => this.tickDevice(device)));
     } finally {
       this.ticking = false;
     }
   }
 
+  private tickDevice(device: Device): Promise<void> {
+    const running = this.activeDevices.get(device.id);
+    if (running) return running;
+    const task = this.processDevice(device).finally(() => {
+      if (this.activeDevices.get(device.id) === task) this.activeDevices.delete(device.id);
+    });
+    this.activeDevices.set(device.id, task);
+    return task;
+  }
+
+  private async processDevice(device: Device): Promise<void> {
+    try {
+      const commands = await this.channel.pending(device.id);
+      for (const command of commands) {
+        let client: FieldClientLike | undefined;
+        try {
+          const context = await this.context(device);
+          client = context.client;
+          await this.execute(device, context.client, context.profile, command, commands);
+        } catch (error) {
+          await client?.close().catch(() => undefined);
+          this.clients.delete(device.id);
+          this.clientSignatures.delete(device.id);
+          this.onError(device, command, error instanceof Error ? error : new Error(String(error)));
+        }
+      }
+    } catch (error) {
+      this.onError(device, { id: "", deviceId: device.id, type: "", status: "QUEUED", parameters: {}, createdAt: "" }, error instanceof Error ? error : new Error(String(error)));
+    }
+  }
+
   private async execute(device: Device, client: FieldClientLike, profile: FieldProfile, command: FieldCommand, pending: FieldCommand[]): Promise<void> {
     if (command.type === "PAUSE" || command.type === "RESUME") {
-      await this.executeLinkedControl(client, profile, command, pending);
+      await this.executeLinkedControl(device, client, profile, command, pending);
       return;
+    }
+    const spec = jobSpecOf(command);
+    const stopIntent = this.stopIntentOf(command);
+    if (stopIntent) {
+      if (!await this.stopAndConfirm(device, client, profile, command, stopIntent.reason, stopIntent.resolution, stopIntent.message)) return;
+      if (stopIntent.resolution === "FAILED") {
+        this.jobs.delete(command.id);
+        await this.channel.receipt(
+          command.id,
+          command.deviceId,
+          "FAILED",
+          stopIntent.message ?? `${stopIntent.reason}；已关闭启停点位并确认停止`,
+          withoutStopIntent(command.result),
+        );
+        return;
+      }
+      if (stopIntent.resolution === "DONE") {
+        if (!spec) {
+          await this.channel.receipt(command.id, command.deviceId, "FAILED", "停止保护已确认，但指令缺少作业包络", withoutStopIntent(command.result));
+          return;
+        }
+        await this.finishJob(device, client, profile, command, spec, true);
+        return;
+      }
+      await this.clearStopIntent(command);
+      if (command.status === "QUEUED" || command.status === "SENT") {
+        await this.channel.receipt(command.id, command.deviceId, "FAILED", "停止保护已确认，但指令尚未进入可继续执行的状态", withoutStopIntent(command.result));
+        return;
+      }
     }
     // 作业联锁与电子围栏（B4）：作业类指令执行前先过安全校验，判不过直接失败收口，不碰硬件。
     // 控制类指令（急停/断电/暂停等）不受此约束——它们是对在途作业的处置动作，急停必须能下达。
     if (isJobCommandType(command.type)) {
       if (device.status === "OFFLINE") {
-        await this.channel.receipt(command.id, "FAILED", "设备离线（作业联锁）：设备未在线，禁止执行作业指令");
+        await this.channel.receipt(command.id, command.deviceId, "FAILED", "设备离线（作业联锁）：设备未在线，禁止执行作业指令", withoutStopIntent(command.result));
         return;
       }
       if (device.plotCode && command.plotCode && device.plotCode !== command.plotCode) {
-        await this.channel.receipt(command.id, "FAILED", `电子围栏拦截：指令地块 ${command.plotCode} 与设备绑定地块 ${device.plotCode} 不一致`);
+        await this.channel.receipt(command.id, command.deviceId, "FAILED", `电子围栏拦截：指令地块 ${command.plotCode} 与设备绑定地块 ${device.plotCode} 不一致`, withoutStopIntent(command.result));
         return;
       }
     }
-    const spec = jobSpecOf(command);
     // 判不出收口条件就不领取、不碰硬件：QUEUED 可以直接收口成 FAILED，
     // 先把指令领成 SENT 再失败，等于把「没人规定开多久」的责任推给超时收口
     if (!spec) {
       // 上游算不出包络时会写明原因（处方缺面积、施肥缺定额、越限只带阈值），照实回给台账
       const blocked = command.parameters?.envelopeBlocked;
-      await this.channel.receipt(
-        command.id,
-        "FAILED",
-        typeof blocked === "string" && blocked.trim() !== "" ? blocked : "指令未给出作业时长或计划作业量，现场网关不猜该开多久",
-      );
+      const reason = typeof blocked === "string" && blocked.trim() !== "" ? blocked : "指令未给出作业时长或计划作业量，现场网关不猜该开多久";
+      if (command.status !== "QUEUED") {
+        const message = `${reason}；已关闭启停点位并确认停止`;
+        if (await this.stopAndConfirm(device, client, profile, command, reason, "FAILED", message)) {
+          await this.channel.receipt(command.id, command.deviceId, "FAILED", message, withoutStopIntent(command.result));
+        }
+        return;
+      }
+      await this.channel.receipt(command.id, command.deviceId, "FAILED", reason);
       return;
     }
     if (command.status === "QUEUED") {
-      await this.channel.dispatch(command.id);
+      await this.channel.dispatch(command.id, command.deviceId);
       // MQTT 指令通道（A2）：与 Modbus 线圈下发并存，领取后补发一条给订阅 command topic 的设备
       this.publishCommand?.(device.deviceNo, command);
-      await this.startJob(client, profile, command, spec);
+      await this.startJob(device, client, profile, command, spec);
       return;
     }
     if (command.status === "SENT") {
       // 上一轮领取后没写成功（掉线、从站忙）：重发一次线圈写入，Modbus 的写线圈本身可重复执行
-      await this.startJob(client, profile, command, spec);
+      await this.startJob(device, client, profile, command, spec);
       return;
     }
     if (command.status === "ACKED") {
-      await this.finishJob(client, profile, command, spec);
+      await this.finishJob(device, client, profile, command, spec);
     }
   }
 
-  private async executeLinkedControl(client: FieldClientLike, profile: FieldProfile, command: FieldCommand, pending: FieldCommand[]): Promise<void> {
+  private async executeLinkedControl(device: Device, client: FieldClientLike, profile: FieldProfile, command: FieldCommand, pending: FieldCommand[]): Promise<void> {
+    const stopIntent = this.stopIntentOf(command);
+    if (stopIntent) {
+      if (!await this.stopAndConfirm(device, client, profile, command, stopIntent.reason, stopIntent.resolution, stopIntent.message)) return;
+      await this.channel.receipt(
+        command.id,
+        command.deviceId,
+        "FAILED",
+        stopIntent.message ?? `${stopIntent.reason}；已关闭启停点位并确认停止，禁止${command.type === "RESUME" ? "恢复运行" : "继续执行"}`,
+        withoutStopIntent(command.result),
+      );
+      return;
+    }
     const targetId = typeof command.parameters?.targetCommandId === "string" ? command.parameters.targetCommandId : "";
     const target = pending.find((item) => item.id === targetId && item.deviceId === command.deviceId);
     const expected = command.type === "PAUSE" ? ["SENT", "ACKED", "PAUSED"] : ["PAUSED", "ACKED"];
     if (!target || !expected.includes(target.status)) {
-      await this.channel.receipt(command.id, "FAILED", `目标指令不存在或当前状态为 ${target?.status ?? "不存在"}，无法${command.type === "PAUSE" ? "暂停" : "恢复"}`);
+      await this.channel.receipt(command.id, command.deviceId, "FAILED", `目标指令不存在或当前状态为 ${target?.status ?? "不存在"}，无法${command.type === "PAUSE" ? "暂停" : "恢复"}`);
       return;
     }
-    if (command.status === "QUEUED") await this.channel.dispatch(command.id);
+    if (command.status === "QUEUED") await this.channel.dispatch(command.id, command.deviceId);
     if (command.status !== "QUEUED" && command.status !== "SENT" && command.status !== "ACKED") {
-      await this.channel.receipt(command.id, "FAILED", `联动指令状态 ${command.status} 不支持现场执行`);
+      await this.channel.receipt(command.id, command.deviceId, "FAILED", `联动指令状态 ${command.status} 不支持现场执行`);
       return;
     }
 
     const previousAt = command.type === "PAUSE" ? target.resumedAt : target.pausedAt;
     const previousMs = previousAt === undefined ? NaN : Date.parse(previousAt);
-    const state = this.jobs.get(targetId) ?? {
-      startedAtMs: startedAtMs(target),
-      pausedMs: 0,
-      pausedAtMs: command.type === "RESUME" && Number.isFinite(previousMs) ? previousMs : null,
-      baselineCounts: null,
-    };
+    const targetStopIntent = this.stopIntentOf(target);
+    if (targetStopIntent && targetStopIntent.resolution !== "CONTINUE") {
+      if (!await this.stopAndConfirm(device, client, profile, target, targetStopIntent.reason, targetStopIntent.resolution, targetStopIntent.message)) return;
+      if (targetStopIntent.resolution === "FAILED") {
+        await this.channel.receipt(target.id, target.deviceId, "FAILED", targetStopIntent.message ?? `${targetStopIntent.reason}；已确认停止`, withoutStopIntent(target.result));
+      }
+      await this.channel.receipt(command.id, command.deviceId, "FAILED", "目标指令处于停止保护状态，禁止暂停或恢复运行", withoutStopIntent(command.result));
+      return;
+    }
+    const state = this.jobs.get(targetId) ?? restoredJobState(target, this.now());
     this.jobs.set(targetId, state);
     const atMs = Math.max(this.now(), Number.isFinite(previousMs) ? previousMs + 1 : 0);
     const at = new Date(atMs).toISOString();
     if (command.type === "PAUSE") {
-      await client.writeBoolean(profile.switchPoint, false);
-      if (state && state.pausedAtMs === null) state.pausedAtMs = atMs;
-      await this.channel.receipt(command.id, "DONE", "已关闭启停点位，暂停指令完成", undefined, at);
+      if (!await this.stopAndConfirm(device, client, profile, target, "暂停指令", "CONTINUE")) return;
+      await this.clearStopIntent(target);
+      if (state.pausedAtMs === null) state.pausedAtMs = atMs;
+      await this.channel.receipt(command.id, command.deviceId, "DONE", "已关闭启停点位并确认停止，暂停指令完成", undefined, at);
       return;
     }
 
+    if (targetStopIntent) {
+      if (!await this.stopAndConfirm(device, client, profile, target, targetStopIntent.reason, targetStopIntent.resolution, targetStopIntent.message)) return;
+      await this.clearStopIntent(target);
+    }
     if (await this.isFaulted(client, profile)) {
-      await client.writeBoolean(profile.switchPoint, false).catch(() => undefined);
-      await this.channel.receipt(command.id, "FAILED", `设备故障输入置位（${profile.faultLabel}），禁止恢复运行`);
+      if (await this.stopAndConfirm(device, client, profile, command, "设备故障，禁止恢复运行", "FAILED", `设备故障输入置位（${profile.faultLabel}），已关闭启停点位并确认停止，禁止恢复运行`)) {
+        await this.channel.receipt(command.id, command.deviceId, "FAILED", `设备故障输入置位（${profile.faultLabel}），已关闭启停点位并确认停止，禁止恢复运行`, withoutStopIntent(command.result));
+      }
       return;
     }
     await client.writeBoolean(profile.switchPoint, true);
@@ -494,91 +583,214 @@ export class FieldGateway {
       state.pausedMs += Math.max(0, atMs - state.pausedAtMs);
       state.pausedAtMs = null;
     }
-    await this.channel.receipt(command.id, "DONE", "已写入启停点位，恢复指令完成", undefined, at);
+    await this.channel.receipt(command.id, command.deviceId, "DONE", "已写入启停点位，恢复指令完成", undefined, at);
+  }
+
+  /** 关停点位并回读运行反馈；没有确认停机就绝不把原指令报成终态 */
+  private async stopAndConfirm(
+    device: Device,
+    client: FieldClientLike,
+    profile: FieldProfile,
+    command: FieldCommand,
+    reason: string,
+    resolution: StopResolution = "CONTINUE",
+    message?: string,
+  ): Promise<boolean> {
+    let intent = this.stopIntentOf(command);
+    if (!intent) {
+      intent = { reason, at: new Date(this.now()).toISOString(), resolution, ...(message === undefined ? {} : { message }), persisted: false };
+      this.stopIntents.set(command.id, intent);
+    }
+    const persisted = await this.persistStopIntent(device, command, intent);
+    try {
+      await client.writeBoolean(profile.switchPoint, false);
+      const running = await client.readBoolean(profile.runFeedbackPoint);
+      if (!running) {
+        if (!persisted) return false;
+        this.stopIntents.delete(command.id);
+        return true;
+      }
+      this.onError(device, command, new Error(`${reason}：已写关停点位，但运行反馈仍为真`));
+      return false;
+    } catch (error) {
+      this.onError(device, command, new Error(`${reason}：关停或反馈确认失败：${error instanceof Error ? error.message : String(error)}`));
+      return false;
+    }
+  }
+
+  private stopIntentOf(command: FieldCommand): StopIntent | undefined {
+    const cached = this.stopIntents.get(command.id);
+    if (cached) {
+      if (command.result?.stopRequired === true) cached.persisted = true;
+      return cached;
+    }
+    if (command.result?.stopRequired !== true) return undefined;
+    const reason = typeof command.result.stopReason === "string" && command.result.stopReason.trim() !== "" ? command.result.stopReason : "关停未确认";
+    const rawAt = typeof command.result.stopRequiredAt === "string" ? Date.parse(command.result.stopRequiredAt) : NaN;
+    const at = Number.isFinite(rawAt) ? command.result.stopRequiredAt as string : new Date(this.now()).toISOString();
+    const rawResolution = command.result.stopResolution;
+    const resolution: StopResolution = rawResolution === "FAILED" || rawResolution === "DONE" || rawResolution === "CONTINUE"
+      ? rawResolution
+      : command.type === "ESTOP" || command.type === "POWER_OFF"
+        ? "DONE"
+        : command.status === "QUEUED" || command.status === "SENT" ? "FAILED" : "CONTINUE";
+    const message = typeof command.result.stopMessage === "string" ? command.result.stopMessage : undefined;
+    const intent: StopIntent = { reason, at, resolution, ...(message === undefined ? {} : { message }), persisted: true };
+    this.stopIntents.set(command.id, intent);
+    return intent;
+  }
+
+  private async persistStopIntent(device: Device, command: FieldCommand, intent: StopIntent): Promise<boolean> {
+    if (intent.persisted) return true;
+    const result = stopResult(command.result, intent);
+    if (result.startedAt === undefined) result.startedAt = new Date(startedAtMs(command)).toISOString();
+    try {
+      await this.channel.receipt(command.id, command.deviceId, "ACKED", `${intent.reason}：停止保护意图已持久化`, result, intent.at);
+      intent.persisted = true;
+      command.status = "ACKED";
+      command.ackedAt ??= intent.at;
+      command.result = result;
+      return true;
+    } catch (error) {
+      this.onError(device, command, new Error(`${intent.reason}：停止保护意图持久化失败：${error instanceof Error ? error.message : String(error)}`));
+      return false;
+    }
+  }
+
+  private async clearStopIntent(command: FieldCommand): Promise<void> {
+    const intent = this.stopIntentOf(command);
+    if (!intent) return;
+    const result = withoutStopIntent(command.result);
+    try {
+      await this.channel.receipt(command.id, command.deviceId, "ACKED", "运行反馈已确认停止，清除停止保护", result, intent.at);
+      this.stopIntents.delete(command.id);
+      command.result = result;
+    } catch (error) {
+      this.stopIntents.set(command.id, { ...intent, persisted: command.result?.stopRequired === true });
+      throw error;
+    }
   }
 
   /** 第二步：写入启停点位，读一眼故障输入，没问题就报「设备已接收」 */
-  private async startJob(client: FieldClientLike, profile: FieldProfile, command: FieldCommand, spec: JobSpec): Promise<void> {
+  private async startJob(device: Device, client: FieldClientLike, profile: FieldProfile, command: FieldCommand, spec: JobSpec): Promise<void> {
     const on = !spec.stopOnly;
-    await client.writeBoolean(profile.switchPoint, on);
-    let faulted: boolean;
+    const startedAt = this.now();
+    const previous = this.jobs.get(command.id) ?? restoredJobState(command, startedAt);
+    let hardwareReady = false;
     try {
-      faulted = await this.isFaulted(client, profile);
+      await client.writeBoolean(profile.switchPoint, on);
+      const faulted = await this.isFaulted(client, profile);
+      if (faulted) {
+        const message = `设备故障输入置位（${profile.faultLabel}），已关闭启停点位并确认停止`;
+        if (await this.stopAndConfirm(device, client, profile, command, "启动后检测到设备故障", "FAILED", message)) {
+          this.jobs.delete(command.id);
+          hardwareReady = true;
+          await this.channel.receipt(command.id, command.deviceId, "FAILED", message, withoutStopIntent(command.result));
+        }
+        return;
+      }
+      let baselineCounts = previous.baselineCounts;
+      if (!spec.stopOnly && profile.meter && baselineCounts === null) {
+        baselineCounts = (await this.readMeterValue(client, profile.meter, null)) ?? null;
+      }
+      this.jobs.set(command.id, { ...previous, startedAtMs: previous.startedAtMs || startedAt, baselineCounts });
+      hardwareReady = true;
+      if (command.status !== "ACKED") {
+        await this.channel.receipt(
+          command.id,
+          command.deviceId,
+          "ACKED",
+          `已写入${on ? "启" : "停"}点位 ${profile.switchLabel}`,
+          { startedAt: new Date(this.jobs.get(command.id)!.startedAtMs).toISOString(), meterBaselineCounts: baselineCounts },
+        );
+      }
     } catch (error) {
-      await client.writeBoolean(profile.switchPoint, false).catch(() => undefined);
+      if (!hardwareReady) {
+        const detail = error instanceof Error ? error.message : String(error);
+        const message = `启动或基线读取失败，已关闭启停点位并确认停止：${detail}`;
+        if (await this.stopAndConfirm(device, client, profile, command, `启动或基线读取失败：${detail}`, "FAILED", message)) {
+          this.jobs.delete(command.id);
+          await this.channel.receipt(command.id, command.deviceId, "FAILED", message, withoutStopIntent(command.result));
+        }
+      }
       throw error;
     }
-    if (faulted) {
-      // 刚写下去就撞上故障输入：先把开关收回位再报失败，别让阀门挂在打开状态等人来关
-      await client.writeBoolean(profile.switchPoint, false).catch(() => undefined);
-      await this.channel.receipt(command.id, "FAILED", `设备故障输入置位（${profile.faultLabel}），已关闭启停点位止损`);
-      return;
-    }
-    let baselineCounts: number | null = null;
-    if (!spec.stopOnly && profile.meter) {
-      try {
-        baselineCounts = (await this.readMeterValue(client, profile.meter, null)) ?? null;
-      } catch (error) {
-        await client.writeBoolean(profile.switchPoint, false).catch(() => undefined);
-        throw error;
-      }
-    }
-    this.jobs.set(command.id, { startedAtMs: this.now(), pausedMs: 0, pausedAtMs: null, baselineCounts });
-    await this.channel.receipt(command.id, "ACKED", `已写入${on ? "启" : "停"}点位 ${profile.switchLabel}`);
   }
 
   /** 第三步：读反馈判收口，够了就关点位并带上实测作业量结单 */
-  private async finishJob(client: FieldClientLike, profile: FieldProfile, command: FieldCommand, spec: JobSpec): Promise<void> {
+  private async finishJob(device: Device, client: FieldClientLike, profile: FieldProfile, command: FieldCommand, spec: JobSpec, stopConfirmed = false): Promise<void> {
+    const state = this.jobs.get(command.id) ?? restoredJobState(command, this.now());
+    this.jobs.set(command.id, state);
     let faulted: boolean;
     try {
       faulted = await this.isFaulted(client, profile);
     } catch (error) {
-      this.jobs.delete(command.id);
-      await client.writeBoolean(profile.switchPoint, false).catch(() => undefined);
-      await this.channel.receipt(command.id, "FAILED", `故障反馈读取失败，已关闭启停点位止损：${error instanceof Error ? error.message : String(error)}`);
+      const detail = error instanceof Error ? error.message : String(error);
+      const message = `故障反馈读取失败，已关闭启停点位并确认停止：${detail}`;
+      if (await this.stopAndConfirm(device, client, profile, command, `故障反馈读取失败：${detail}`, "FAILED", message)) {
+        this.jobs.delete(command.id);
+        await this.channel.receipt(command.id, command.deviceId, "FAILED", message, withoutStopIntent(command.result));
+      }
       return;
     }
     if (faulted) {
-      // 作业中出故障先关点位止损，再如实报失败：阀门挂在打开状态等人来关是最坏结果
-      await client.writeBoolean(profile.switchPoint, false).catch(() => undefined);
-      this.jobs.delete(command.id);
-      await this.channel.receipt(command.id, "FAILED", `作业中故障输入置位（${profile.faultLabel}），已关闭启停点位止损`);
+      const message = `作业中故障输入置位（${profile.faultLabel}），已关闭启停点位并确认停止`;
+      if (await this.stopAndConfirm(device, client, profile, command, "作业中检测到设备故障", "FAILED", message)) {
+        this.jobs.delete(command.id);
+        await this.channel.receipt(command.id, command.deviceId, "FAILED", message, withoutStopIntent(command.result));
+      }
       return;
     }
     if (command.status === "PAUSED") return;
 
-    const state = this.jobs.get(command.id);
     const nowMs = this.now();
-    const pausedMs = (state?.pausedMs ?? 0) + (state?.pausedAtMs === null || state?.pausedAtMs === undefined ? 0 : Math.max(0, nowMs - state.pausedAtMs));
-    const elapsedMin = Math.max(0, Math.round((nowMs - (state?.startedAtMs ?? startedAtMs(command)) - pausedMs) / 60_000));
+    const pausedMs = state.pausedMs + (state.pausedAtMs === null ? 0 : Math.max(0, nowMs - state.pausedAtMs));
+    const elapsedMs = Math.max(0, nowMs - state.startedAtMs - pausedMs);
+    const elapsedMin = Math.floor(elapsedMs / 60_000);
     let measured: number | undefined;
-    if (profile.meter && state) {
+    if (profile.meter && state.baselineCounts !== null) {
       try {
         measured = await this.readMeterValue(client, profile.meter, state.baselineCounts);
       } catch (error) {
-        this.jobs.delete(command.id);
-        await client.writeBoolean(profile.switchPoint, false).catch(() => undefined);
-        await this.channel.receipt(command.id, "FAILED", `作业计量读取失败，已关闭启停点位止损：${error instanceof Error ? error.message : String(error)}`);
+        const detail = error instanceof Error ? error.message : String(error);
+        const message = `作业计量读取失败，已关闭启停点位并确认停止：${detail}`;
+        if (await this.stopAndConfirm(device, client, profile, command, `作业计量读取失败：${detail}`, "FAILED", message)) {
+          this.jobs.delete(command.id);
+          await this.channel.receipt(command.id, command.deviceId, "FAILED", message, withoutStopIntent(command.result));
+        }
         return;
       }
     }
 
     if (spec.stopOnly) {
-      // 急停要的是「真的停了」：运行反馈为假才允许结单，且必须带到位确认
-      const running = await client.readBoolean(profile.runFeedbackPoint);
-      if (running) return;
+      if (!stopConfirmed && !await this.stopAndConfirm(device, client, profile, command, command.type === "POWER_OFF" ? "断电指令" : "急停指令", "DONE")) return;
       this.jobs.delete(command.id);
-      await this.channel.receipt(command.id, "DONE", "运行反馈已消失，急停到位", { confirmed: true });
+      const result: Record<string, unknown> = { confirmed: true };
+      if (command.type === "POWER_OFF") result.powerIsolated = false;
+      await this.channel.receipt(
+        command.id,
+        command.deviceId,
+        "DONE",
+        command.type === "POWER_OFF" ? "运行反馈已消失，启停机构已确认停止；未配置断电隔离点位" : "运行反馈已消失，急停到位",
+        result,
+      );
       return;
     }
 
     const volumeReached = measured !== undefined && spec.targetVolume !== undefined && measured >= spec.targetVolume;
-    const durationReached = spec.durationMin !== undefined && elapsedMin >= spec.durationMin;
+    const durationReached = spec.durationMin !== undefined && elapsedMs >= spec.durationMin * 60_000;
     if (!volumeReached && !durationReached) return;
 
-    await client.writeBoolean(profile.switchPoint, false);
-    // 关阀后再读一次表：管路里的余量不计入本轮用量，最后一次读数才是作业量
-    const finalMeasured = profile.meter && state ? await this.readMeterValue(client, profile.meter, state.baselineCounts) : measured;
+    if (!stopConfirmed && !await this.stopAndConfirm(device, client, profile, command, "作业收口", "DONE")) return;
+    let finalMeasured = measured;
+    if (profile.meter && state.baselineCounts !== null) {
+      try {
+        finalMeasured = await this.readMeterValue(client, profile.meter, state.baselineCounts);
+      } catch (error) {
+        this.onError(device, command, error instanceof Error ? error : new Error(String(error)));
+        return;
+      }
+    }
     this.jobs.delete(command.id);
     const result: Record<string, unknown> = { durationMin: elapsedMin };
     if (finalMeasured !== undefined && profile.meter) {
@@ -586,8 +798,9 @@ export class FieldGateway {
     }
     await this.channel.receipt(
       command.id,
+      command.deviceId,
       "DONE",
-      volumeReached ? `计划作业量达成（实测 ${finalMeasured ?? 0} ${profile.meter?.unit ?? ""}），已关闭启停点位` : `作业满 ${elapsedMin} 分钟，已关闭启停点位`,
+      volumeReached ? `计划作业量达成（实测 ${finalMeasured ?? 0} ${profile.meter?.unit ?? ""}），已关闭启停点位并确认停止` : `作业满 ${elapsedMin} 分钟，已关闭启停点位并确认停止`,
       result,
     );
   }
@@ -613,9 +826,45 @@ function round(value: number, digits: number): number {
   return Math.round(value * factor) / factor;
 }
 
-/** 网关重启后不认识这条在途指令，作业起点退回状态机记录的最后一次推进时刻 */
+function withoutStopIntent(result: Record<string, unknown> | undefined): Record<string, unknown> {
+  const cleaned = { ...result };
+  delete cleaned.stopRequired;
+  delete cleaned.stopReason;
+  delete cleaned.stopRequiredAt;
+  delete cleaned.stopResolution;
+  delete cleaned.stopMessage;
+  return cleaned;
+}
+
+function stopResult(result: Record<string, unknown> | undefined, intent: StopIntent): Record<string, unknown> {
+  return {
+    ...withoutStopIntent(result),
+    stopRequired: true,
+    stopReason: intent.reason,
+    stopRequiredAt: intent.at,
+    stopResolution: intent.resolution,
+    ...(intent.message === undefined ? {} : { stopMessage: intent.message }),
+  };
+}
+
 function startedAtMs(command: FieldCommand): number {
   const at = command.ackedAt ?? command.sentAt ?? command.createdAt;
   const parsed = Date.parse(at);
   return Number.isFinite(parsed) ? parsed : Date.now();
+}
+
+/** 网关重启后从已持久化的 ACKED result 重建作业状态；历史暂停时长未知时按零计，宁可早收口 */
+function restoredJobState(command: FieldCommand, nowMs: number): JobState {
+  const result = command.result ?? {};
+  const persistedStart = typeof result.startedAt === "string" ? Date.parse(result.startedAt) : NaN;
+  const startedAt = Number.isFinite(persistedStart) ? persistedStart : startedAtMs(command);
+  const rawBaseline = result.meterBaselineCounts;
+  const baselineCounts = typeof rawBaseline === "number" && Number.isFinite(rawBaseline) ? rawBaseline : null;
+  const pausedAt = command.pausedAt === undefined ? NaN : Date.parse(command.pausedAt);
+  return {
+    startedAtMs: Math.min(startedAt, nowMs),
+    pausedMs: 0,
+    pausedAtMs: command.status === "PAUSED" && Number.isFinite(pausedAt) ? Math.min(pausedAt, nowMs) : null,
+    baselineCounts,
+  };
 }

@@ -49,7 +49,7 @@ function makeChannel(commands: FieldCommand[]) {
     calls.push({ method, path: url.pathname, deviceId: url.searchParams.get("deviceId"), ...(body ? { body } : {}) });
 
     if (method === "GET" && url.pathname === "/api/v1/control/device/pending") {
-      const items = [...rows.values()].filter((row) => row.deviceId === url.searchParams.get("deviceId"));
+      const items = [...rows.values()].filter((row) => row.deviceId === url.searchParams.get("deviceId") && !["DONE", "FAILED", "CANCELLED"].includes(row.status));
       return reply(200, { code: "OK", message: "", data: { items, total: items.length, page: 1, size: 50, pages: 1 } });
     }
     if (method === "POST" && url.pathname === "/api/v1/control/device/dispatch") {
@@ -63,6 +63,7 @@ function makeChannel(commands: FieldCommand[]) {
       const row = rows.get(body?.commandId as string);
       if (!row) return reply(404, { code: "CONTROL-404", message: "指令不存在", data: null });
       row.status = body?.status as FieldCommand["status"];
+      if (body?.result) row.result = body.result;
       const at = body?.at ?? new Date(clock.now()).toISOString();
       if (row.status === "ACKED") {
         row.ackedAt = at;
@@ -108,9 +109,12 @@ class FakeModbus implements ModbusClientLike {
   inputs = new Map<number, boolean>();
   registers = new Map<number, number>();
   closed = 0;
+  failStopWrite = false;
+  failFeedbackAt: number | null = null;
 
   async readDiscreteInputs(address: number, quantity: number): Promise<boolean[]> {
     this.inputReads.push(address);
+    if (this.failFeedbackAt === address) throw new Error("feedback unavailable");
     return Array.from({ length: quantity }, (_, index) => this.inputs.get(address + index) ?? false);
   }
 
@@ -121,6 +125,7 @@ class FakeModbus implements ModbusClientLike {
 
   async writeCoil(address: number, on: boolean): Promise<void> {
     this.writes.push({ address, on });
+    if (!on && this.failStopWrite) throw new Error("stop write rejected");
   }
 
   async close(): Promise<void> {
@@ -242,7 +247,11 @@ describe("现场协议网关", () => {
     // WATER_M3 剖面：启停线圈 0x0000，故障输入 0x0001
     expect(modbus.writes).toEqual([{ address: 0x0000, on: true }]);
     expect(modbus.inputReads).toEqual([0x0001]);
-    expect(channel.receipt(queued.id)).toMatchObject({ status: "ACKED" });
+    expect(channel.receipt(queued.id)).toMatchObject({
+      status: "ACKED",
+      deviceId: pump.id,
+      result: { startedAt: new Date(channel.now()).toISOString(), meterBaselineCounts: 0 },
+    });
     expect(channel.receipt(queued.id)?.message).toContain("0x0000");
     // 一轮只推进一步：同一轮不许既写线圈又结单
     expect(channel.rows.get(queued.id)?.status).toBe("ACKED");
@@ -395,6 +404,28 @@ describe("现场协议网关", () => {
     await gateway.stop();
   });
 
+  it.each(["PAUSE", "RESUME"] as const)("%s 不得清除目标指令的完成停止保护并重新写启", async (type) => {
+    const pump = await pumpDevice();
+    const job = command({
+      id: `cmd-protected-${type}`,
+      deviceId: pump.id,
+      status: type === "RESUME" ? "PAUSED" : "ACKED",
+      ackedAt: new Date(CLOCK_START).toISOString(),
+      result: { stopRequired: true, stopReason: "急停指令", stopResolution: "DONE" },
+    });
+    const control = command({ id: `cmd-${type}-protected`, deviceId: pump.id, type, status: "QUEUED", parameters: { targetCommandId: job.id } });
+    const channel = makeChannel([control, job]);
+    const modbus = new FakeModbus();
+    const gateway = new FieldGateway({ devices: ledgerOf([pump]), fetchImpl: channel.fetchImpl, clientFor: () => modbus, now: channel.now });
+
+    await gateway.tick();
+
+    expect(modbus.writes.some((write) => write.on)).toBe(false);
+    expect(channel.receipt(control.id)).toMatchObject({ status: "FAILED" });
+    expect(channel.receipt(control.id)?.message).toContain("禁止暂停或恢复运行");
+    await gateway.stop();
+  });
+
   it("故障输入：接单后即失败，作业中故障先关阀止损", async () => {
     const pump = await pumpDevice();
 
@@ -407,7 +438,7 @@ describe("现场协议网关", () => {
     // 线圈写下去了但读到故障输入：先收回线圈再报失败，不给现场留一个挂在打开位的阀门
     expect(startModbus.writes).toEqual([{ address: 0x0000, on: true }, { address: 0x0000, on: false }]);
     expect(startChannel.receipt(faultAtStart.id)).toMatchObject({ status: "FAILED" });
-    expect(startChannel.receipt(faultAtStart.id)?.message).toContain("止损");
+    expect(startChannel.receipt(faultAtStart.id)?.message).toContain("确认停止");
 
     const faultRunning = command({ id: "cmd-fault-running", deviceId: pump.id, status: "ACKED" });
     const runningChannel = makeChannel([faultRunning]);
@@ -417,7 +448,7 @@ describe("现场协议网关", () => {
     await runningGateway.tick();
     expect(runningModbus.writes).toEqual([{ address: 0x0000, on: false }]);
     expect(runningChannel.receipt(faultRunning.id)).toMatchObject({ status: "FAILED" });
-    expect(runningChannel.receipt(faultRunning.id)?.message).toContain("止损");
+    expect(runningChannel.receipt(faultRunning.id)?.message).toContain("确认停止");
 
     await startGateway.stop();
     await runningGateway.stop();
@@ -445,10 +476,12 @@ describe("现场协议网关", () => {
     expect(modbus.writes).toEqual([{ address: 0x0000, on: false }]);
     expect(channel.rows.get(estop.id)?.status).toBe("ACKED");
 
-    // 第二轮：运行反馈还在，不许结单
+    // 第二轮：运行反馈还在，不许结单；停止保护意图仍留在 ACKED result
     await gateway.tick();
     expect(channel.rows.get(estop.id)?.status).toBe("ACKED");
-    expect(channel.calls.filter((call) => call.path === "/api/v1/control/device/receipt")).toHaveLength(1);
+    expect(channel.calls.filter((call) => call.path === "/api/v1/control/device/receipt" && call.body?.status === "ACKED")).toHaveLength(2);
+    expect(channel.calls.some((call) => call.body?.status === "DONE" || call.body?.status === "FAILED")).toBe(false);
+    expect(channel.rows.get(estop.id)?.result).toMatchObject({ stopRequired: true, stopReason: "急停指令" });
 
     // 反馈消失后才 DONE，且必须带到位确认，否则 control-service 会拒收
     modbus.inputs.set(0x0000, false);
@@ -462,15 +495,187 @@ describe("现场协议网关", () => {
     const stale = command({ id: "cmd-no-baseline", deviceId: pump.id, status: "ACKED", ackedAt: new Date(CLOCK_START).toISOString() });
     const channel = makeChannel([stale]);
     const modbus = new FakeModbus();
-    // 表计停在 1200 立方米——这是这台泵从出厂到现在的累计量，不是本轮用量
     modbus.setVolumeM3(1200);
     channel.advance(10);
     const gateway = new FieldGateway({ devices: ledgerOf([pump]), fetchImpl: channel.fetchImpl, clientFor: () => modbus, now: channel.now });
     await gateway.tick();
 
-    // 没有基线就连表都不读：读了也没有可比的前值，只会诱导出「累计量即用量」的错觉
     expect(modbus.meterReads).toBe(0);
     expect(channel.receipt(stale.id)?.result).toEqual({ durationMin: 10 });
+    await gateway.stop();
+  });
+
+  it("网关重启后沿用已持久化的起点与计量基线", async () => {
+    const pump = await pumpDevice();
+    const stale = command({
+      id: "cmd-restored-baseline",
+      deviceId: pump.id,
+      status: "ACKED",
+      ackedAt: new Date(CLOCK_START).toISOString(),
+      result: { startedAt: new Date(CLOCK_START).toISOString(), meterBaselineCounts: 1200 },
+    });
+    const channel = makeChannel([stale]);
+    const modbus = new FakeModbus();
+    modbus.setVolumeM3(1208);
+    channel.advance(10);
+    const gateway = new FieldGateway({ devices: ledgerOf([pump]), fetchImpl: channel.fetchImpl, clientFor: () => modbus, now: channel.now });
+    await gateway.tick();
+
+    expect(channel.receipt(stale.id)?.result).toEqual({ durationMin: 10, waterVolumeM3: 8 });
+    await gateway.stop();
+  });
+
+  it.each(["stop-write", "feedback-read", "still-running"] as const)("关停未确认（%s）时不把原指令报成 FAILED", async (failure) => {
+    const pump = await pumpDevice();
+    const job = command({ id: `cmd-stop-${failure}`, deviceId: pump.id, status: "ACKED", ackedAt: new Date(CLOCK_START).toISOString() });
+    const channel = makeChannel([job]);
+    const modbus = new FakeModbus();
+    if (failure === "stop-write") modbus.failStopWrite = true;
+    if (failure === "feedback-read") modbus.failFeedbackAt = 0;
+    if (failure === "still-running") modbus.inputs.set(0, true);
+    channel.advance(10);
+    const errors: string[] = [];
+    const gateway = new FieldGateway({
+      devices: ledgerOf([pump]), fetchImpl: channel.fetchImpl, clientFor: () => modbus, now: channel.now,
+      onError: (_device, _command, error) => errors.push(error.message),
+    });
+
+    await gateway.tick();
+    expect(channel.rows.get(job.id)?.status).toBe("ACKED");
+    expect(channel.receipt(job.id)).toMatchObject({
+      status: "ACKED",
+      result: { stopRequired: true, stopReason: "作业收口", stopRequiredAt: new Date(channel.now()).toISOString(), stopResolution: "DONE" },
+    });
+    expect(channel.calls.some((call) => call.body?.status === "DONE" || call.body?.status === "FAILED")).toBe(false);
+    expect(errors).toHaveLength(1);
+    await gateway.stop();
+  });
+
+  it("关停写失败后重启只重试关停，不重新启动设备", async () => {
+    const pump = await pumpDevice();
+    const job = command({ id: "cmd-stop-restart", deviceId: pump.id, status: "ACKED", ackedAt: new Date(CLOCK_START).toISOString() });
+    const channel = makeChannel([job]);
+    const modbus = new FakeModbus();
+    modbus.failStopWrite = true;
+    channel.advance(10);
+    const first = new FieldGateway({ devices: ledgerOf([pump]), fetchImpl: channel.fetchImpl, clientFor: () => modbus, now: channel.now });
+    await first.tick();
+    expect(channel.rows.get(job.id)?.result).toMatchObject({ stopRequired: true, stopResolution: "DONE" });
+    expect(channel.rows.get(job.id)?.status).toBe("ACKED");
+    await first.stop();
+
+    modbus.failStopWrite = false;
+    const restarted = new FieldGateway({ devices: ledgerOf([pump]), fetchImpl: channel.fetchImpl, clientFor: () => modbus, now: channel.now });
+    await restarted.tick();
+
+    expect(modbus.writes).toEqual([{ address: 0, on: false }, { address: 0, on: false }]);
+    expect(modbus.writes.some((write) => write.on)).toBe(false);
+    expect(channel.receipt(job.id)).toMatchObject({ status: "DONE", result: { durationMin: 10 } });
+    expect(channel.rows.get(job.id)?.result?.stopRequired).toBeUndefined();
+    await restarted.stop();
+  });
+
+  it("停止保护 ACKED 回执失败后下一轮仍不重新写启", async () => {
+    const device = await plcDevice("SIEMENS_S7", "SIEMENS_S7_WATER_M3");
+    const job = command({ id: "cmd-stop-ack-failed", deviceId: device.id });
+    const channel = makeChannel([job]);
+    const plc = new FakePlc();
+    plc.meterReadError = new Error("baseline unavailable");
+    const gateway = new FieldGateway({ devices: ledgerOf([device]), fetchImpl: channel.fetchImpl, plcClientFor: () => plc, now: channel.now });
+
+    channel.breakReceipts();
+    await gateway.tick();
+    expect(channel.rows.get(job.id)?.status).toBe("SENT");
+    expect(channel.rows.get(job.id)?.result?.stopRequired).toBeUndefined();
+    expect(plc.writes).toEqual([{ point: "DB1,X0.0", value: true }, { point: "DB1,X0.0", value: false }]);
+
+    channel.healReceipts();
+    plc.meterReadError = null;
+    channel.calls.length = 0;
+    await gateway.tick();
+
+    expect(channel.calls.map((call) => call.path)).toEqual([
+      "/api/v1/control/device/pending",
+      "/api/v1/control/device/receipt",
+      "/api/v1/control/device/receipt",
+    ]);
+    expect(plc.writes).toEqual([
+      { point: "DB1,X0.0", value: true },
+      { point: "DB1,X0.0", value: false },
+      { point: "DB1,X0.0", value: false },
+    ]);
+    expect(plc.writes.filter((write) => write.value)).toHaveLength(1);
+    expect(channel.receipt(job.id)).toMatchObject({ status: "FAILED" });
+    expect(channel.rows.get(job.id)?.result?.stopRequired).toBeUndefined();
+    await gateway.stop();
+  });
+
+  it("只给目标水量而没有硬时长上限的旧指令不启动，已在途的先确认停机", async () => {
+    const pump = await pumpDevice();
+    const volumeOnly = command({ id: "cmd-volume-only", deviceId: pump.id, parameters: { plan: { totalWaterVolume: 8 } } });
+    const channel = makeChannel([volumeOnly]);
+    const modbus = new FakeModbus();
+    const gateway = new FieldGateway({ devices: ledgerOf([pump]), fetchImpl: channel.fetchImpl, clientFor: () => modbus, now: channel.now });
+
+    await gateway.tick();
+    expect(modbus.writes).toEqual([]);
+    expect(channel.receipt(volumeOnly.id)).toMatchObject({ status: "FAILED", deviceId: pump.id });
+
+    const inFlight = command({ id: "cmd-volume-only-sent", deviceId: pump.id, status: "SENT", parameters: { plan: { totalWaterVolume: 8 } } });
+    channel.rows.set(inFlight.id, { ...inFlight });
+    await gateway.tick();
+    expect(modbus.writes).toEqual([{ address: 0, on: false }]);
+    expect(channel.receipt(inFlight.id)).toMatchObject({ status: "FAILED", deviceId: pump.id });
+    await gateway.stop();
+  });
+
+  it("时长按分钟向下取整，不足一个完整分钟不提前结单", async () => {
+    const pump = await pumpDevice();
+    const job = command({ id: "cmd-duration-floor", deviceId: pump.id, parameters: { durationMin: 1.5 } });
+    const channel = makeChannel([job]);
+    const modbus = new FakeModbus();
+    const gateway = new FieldGateway({ devices: ledgerOf([pump]), fetchImpl: channel.fetchImpl, clientFor: () => modbus, now: channel.now });
+    await gateway.tick();
+
+    channel.advance(1.4);
+    await gateway.tick();
+    expect(channel.rows.get(job.id)?.status).toBe("ACKED");
+    channel.advance(0.1);
+    await gateway.tick();
+    expect(channel.receipt(job.id)).toMatchObject({ status: "DONE", result: { durationMin: 1 } });
+    await gateway.stop();
+  });
+
+  it("单台设备控制 HTTP 挂起会超时，不妨碍另一台设备领单", async () => {
+    const first = await pumpDevice();
+    const second = await pumpDevice();
+    second.deviceNo = "DZ-P-901";
+    const blocked = command({ id: "cmd-blocked-http", deviceId: first.id });
+    const healthy = command({ id: "cmd-healthy-http", deviceId: second.id });
+    const errors: string[] = [];
+    let blockedStarted = false;
+    const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input));
+      if (url.pathname.endsWith("/pending") && url.searchParams.get("deviceId") === first.id) {
+        blockedStarted = true;
+        return await new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(new Error("control timeout")), { once: true });
+        });
+      }
+      if (url.pathname.endsWith("/pending")) {
+        return new Response(JSON.stringify({ code: "OK", message: "", data: { items: [healthy] } }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ code: "OK", message: "", data: healthy }), { status: 200 });
+    }) as unknown as typeof fetch;
+    const gateway = new FieldGateway({
+      devices: ledgerOf([first, second]), fetchImpl, clientFor: () => new FakeModbus(), controlTimeoutMs: 20,
+      onError: (device, _command, error) => errors.push(`${device.id}:${error.message}`),
+    });
+
+    await gateway.tick();
+    expect(blockedStarted).toBe(true);
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toContain(first.id);
     await gateway.stop();
   });
 
@@ -648,7 +853,8 @@ describe("PLC 现场协议网关", () => {
 
     await gateway.tick();
     expect(plc.writes).toEqual([{ point: "DB1,X0.0", value: true }, { point: "DB1,X0.0", value: false }]);
-    expect(channel.rows.get(job.id)?.status).toBe("SENT");
+    expect(channel.rows.get(job.id)?.status).toBe("FAILED");
+    expect(channel.receipt(job.id)?.result?.stopRequired).toBeUndefined();
     expect(errors[0]?.message).toBe("baseline unavailable");
     await gateway.stop();
   });
@@ -667,7 +873,7 @@ describe("PLC 现场协议网关", () => {
 
     expect(plc.writes.at(-1)).toEqual({ point: "DB1,X0.0", value: false });
     expect(channel.receipt(job.id)).toMatchObject({ status: "FAILED" });
-    expect(channel.receipt(job.id)?.message).toContain("已关闭启停点位止损");
+    expect(channel.receipt(job.id)?.message).toContain("已关闭启停点位并确认停止");
     await gateway.stop();
   });
 
