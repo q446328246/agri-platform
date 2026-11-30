@@ -329,11 +329,11 @@ export function createTelemetryHttpServer(dependencies?: TelemetryDependencies):
   const relay = new OutboxService(dependencies?.outbox ?? new InMemoryOutboxStore(), publisher, { tenantId, traceId: "telemetry-relay", producer: "telemetry" });
   relay.start();
 
-  /** 统一事件出口：有本地消息表时先落表再中继，保证服务重启不丢事件 */
-  const emit = async (topic: EventTopicValue, payload: unknown, key?: string): Promise<void> => {
+  /** 统一事件出口：有本地消息表时与业务数据同事务落表，提交后再中继 */
+  const emit = async (topic: EventTopicValue, payload: unknown, key?: string, tx?: unknown): Promise<void> => {
     if (!dependencies?.publishEvents) return;
     if (dependencies.outbox) {
-      await relay.enqueue(undefined, topic, payload, { tenantId, traceId: "telemetry-emit", producer: "telemetry" });
+      await relay.enqueue(tx, topic, payload, { tenantId, traceId: "telemetry-emit", producer: "telemetry" });
       return;
     }
     await publishEvent({ topic, payload, tenantId, traceId: "telemetry-emit", producer: "telemetry", ...(key ? { key } : {}) }, publisher);
@@ -480,65 +480,73 @@ export function createTelemetryHttpServer(dependencies?: TelemetryDependencies):
           ...(typeof depth === "number" ? { depthCm: depth } : {}),
           ...(flags.length > 0 ? { qualityFlags: flags } : {}),
         };
-        const { reading, inserted } = await readings.createIdempotent(undefined, input);
-        let alert: TelemetryAlert | null = null;
-        // 幂等去重（A2）：MQTT QoS 1/2 重投、断网补传会重复上报，
-        // 命中迁移 060 唯一索引时不再落第二条读数，也不重复生成告警、异常日志与越限事件。
-        if (inserted) {
-          if (flags.length > 0) {
-            // 可疑读数不触发阈值告警，避免传感器故障刷告警；异常日志供审计回查
-            await qualityLogs.append(undefined, {
-              id: newReadingId(),
-              readingId: reading.id,
-              deviceId: reading.deviceId,
-              plotCode: reading.plotCode,
-              metric: reading.metric,
-              value: reading.value,
-              unit: reading.unit,
-              recordedAt: reading.recordedAt,
-              flags,
-              createdAt: new Date().toISOString(),
-            });
-          } else {
-            // 地块专属分级规则优先，未配置回落全局；命中多级时只按最严重的一级生成一条告警
-            const applicable = await rules.findEnabled(reading.metric, reading.plotCode);
-            const rule = applicable
-              .filter((candidate) => breaches(candidate, reading.value))
-              .sort((a, b) => RULE_SEVERITY[b.level] - RULE_SEVERITY[a.level])[0] ?? null;
-            if (rule) {
-              alert = {
+        const applicable = flags.length > 0 ? [] : await rules.findEnabled(metric, input.plotCode);
+        const persistReport = async (tx?: unknown): Promise<{ reading: Reading; alert: TelemetryAlert | null }> => {
+          const { reading, inserted } = await readings.createIdempotent(tx, input);
+          let alert: TelemetryAlert | null = null;
+          // 幂等去重（A2）：MQTT QoS 1/2 重投、断网补传会重复上报，
+          // 命中迁移 060 唯一索引时不再落第二条读数，也不重复生成告警、异常日志与越限事件。
+          if (inserted) {
+            if (flags.length > 0) {
+              // 可疑读数不触发阈值告警，避免传感器故障刷告警；异常日志供审计回查
+              await qualityLogs.append(tx, {
                 id: newReadingId(),
+                readingId: reading.id,
                 deviceId: reading.deviceId,
                 plotCode: reading.plotCode,
-                level: rule.level,
-                metric: reading.metric,
-                message: rule.message,
-                createdAt: reading.recordedAt,
-                handled: false,
-              };
-              await alerts.create(undefined, alert);
-              // 越限补灌需要地块台账面积现算执行包络（D3）：同库只读地块表带出，取不到不猜
-              let areaMu: number | undefined;
-              if (db && reading.plotCode) {
-                const rows = await db.$queryRawUnsafe<Record<string, unknown>[]>(
-                  `SELECT area_mu FROM plot_records WHERE parcel_code = $1 AND deleted_at IS NULL LIMIT 1`, reading.plotCode);
-                const value = Number(rows[0]?.area_mu);
-                if (Number.isFinite(value) && value > 0) areaMu = value;
-              }
-              const payload: ThresholdBreachedPayload = {
-                parcelId: reading.plotCode,
                 metric: reading.metric,
                 value: reading.value,
-                threshold: rule.threshold,
-                direction: rule.direction,
-                occurredAt: reading.recordedAt,
-                ...(areaMu === undefined ? {} : { areaMu }),
-              };
-              await emit(EventTopic.TelemetryThresholdBreached, payload, reading.plotCode);
+                unit: reading.unit,
+                recordedAt: reading.recordedAt,
+                flags,
+                createdAt: new Date().toISOString(),
+              });
+            } else {
+              // 命中多级时只按最严重的一级生成一条告警
+              const rule = applicable
+                .filter((candidate) => breaches(candidate, reading.value))
+                .sort((a, b) => RULE_SEVERITY[b.level] - RULE_SEVERITY[a.level])[0] ?? null;
+              if (rule) {
+                alert = {
+                  id: newReadingId(),
+                  deviceId: reading.deviceId,
+                  plotCode: reading.plotCode,
+                  level: rule.level,
+                  metric: reading.metric,
+                  message: rule.message,
+                  createdAt: reading.recordedAt,
+                  handled: false,
+                };
+                await alerts.create(tx, alert);
+                // 越限补灌需要地块台账面积现算执行包络（D3）：同库只读地块表带出，取不到不猜
+                let areaMu: number | undefined;
+                const executor = (tx ?? db) as Pick<PrismaClientLike, "$queryRawUnsafe"> | undefined;
+                if (executor && reading.plotCode) {
+                  const rows = await executor.$queryRawUnsafe<Record<string, unknown>[]>(
+                    `SELECT area_mu FROM plot_records WHERE parcel_code = $1 AND deleted_at IS NULL LIMIT 1`, reading.plotCode);
+                  const value = Number(rows[0]?.area_mu);
+                  if (Number.isFinite(value) && value > 0) areaMu = value;
+                }
+                const payload: ThresholdBreachedPayload = {
+                  parcelId: reading.plotCode,
+                  metric: reading.metric,
+                  value: reading.value,
+                  threshold: rule.threshold,
+                  direction: rule.direction,
+                  occurredAt: reading.recordedAt,
+                  ...(areaMu === undefined ? {} : { areaMu }),
+                };
+                await emit(EventTopic.TelemetryThresholdBreached, payload, reading.plotCode, tx);
+              }
             }
           }
-        }
-        send(res, 201, { reading, alert }, traceId);
+          return { reading, alert };
+        };
+        // SQL 模式必须把读数、告警/质量日志与 outbox 绑到同一事务；任一写入失败全部回滚，重试才能重新生成副作用
+        const result = db && dependencies.outbox
+          ? await db.$transaction((tx) => persistReport(tx))
+          : await persistReport();
+        send(res, 201, result, traceId);
         return;
       }
 

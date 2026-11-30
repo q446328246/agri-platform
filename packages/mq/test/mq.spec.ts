@@ -68,9 +68,11 @@ describe("本地消息表", () => {
 });
 
 describe("消费侧幂等与重试", () => {
-  it("同一事件第二次到达时被幂等拦下", async () => {
+  it("事件处理成功后才写幂等标记", async () => {
     const guard = new IdempotencyGuard(new InMemoryIdempotencyStore());
     expect(await guard.isDuplicate("event-1")).toBe(false);
+    expect(await guard.isDuplicate("event-1")).toBe(false);
+    await guard.mark("event-1");
     expect(await guard.isDuplicate("event-1")).toBe(true);
   });
 
@@ -94,6 +96,21 @@ describe("消费侧幂等与重试", () => {
     // 已处理过的事件再次投递不应触发处理器
     await dispatcher.dispatch(event);
     expect(calls).toBe(3);
+  });
+
+  it("重试耗尽但未转入死信时抛出，且不写幂等标记", async () => {
+    const store = new InMemoryIdempotencyStore();
+    const guard = new IdempotencyGuard(store);
+    const dispatcher = new EventDispatcher({
+      idempotency: guard,
+      retry: { maxAttempts: 2, baseDelayMs: 1, maxDelayMs: 2, deadLetterAfterMaxAttempts: false },
+    });
+    dispatcher.subscribe(EventTopic.PlotCreated, async () => {
+      throw new Error("永久失败");
+    });
+
+    await expect(dispatcher.dispatch(makeEvent("01J0RETRYFAIL000000000"))).rejects.toThrow("永久失败");
+    expect(await guard.isDuplicate("01J0RETRYFAIL000000000")).toBe(false);
   });
 
   it("超过最大尝试次数后转入死信，不阻塞后续事件", async () => {

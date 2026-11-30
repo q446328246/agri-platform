@@ -31,21 +31,12 @@ export class IdempotencyGuard {
     this.prefix = options.prefix ?? "mq:idem:";
   }
 
-  /**
-   * 判断事件是否已处理过；未处理过时同时写入标记，避免并发重复处理。
-   * @param eventId 事件标识
-   * @returns 已处理过返回 true
-   */
+  /** 判断事件是否已处理成功；失败事件不写标记，后续轮询才能重新执行 */
   async isDuplicate(eventId: string): Promise<boolean> {
-    const key = this.prefix + eventId;
-    if (await this.store.has(key)) {
-      return true;
-    }
-    await this.store.set(key, this.ttlMs);
-    return false;
+    return this.store.has(this.prefix + eventId);
   }
 
-  /** 仅写入标记，用于处理成功后补记 */
+  /** 仅在事件全部处理成功后写入标记 */
   async mark(eventId: string): Promise<void> {
     await this.store.set(this.prefix + eventId, this.ttlMs);
   }

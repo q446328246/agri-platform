@@ -1,5 +1,5 @@
 import { EventTopic } from "@agri/contracts";
-import type { DomainEvent } from "@agri/contracts";
+import type { DomainEvent, EventTopicValue } from "@agri/contracts";
 import { describe, expect, it } from "vitest";
 
 import {
@@ -110,6 +110,91 @@ describe("事件日志传输", () => {
 
     expect(await consumer.pollOnce()).toBe(1);
     expect(attempts).toBe(2);
+    expect(await store.readOffset("message-service", EventTopic.TelemetryThresholdBreached)).toBe(1);
+  });
+
+  it("处理失败时不提交位点，下一轮重新执行同一事件", async () => {
+    const store = new InMemoryEventLogStore();
+    const publisher = new EventLogPublisher(store, { tenantId: "tenant-demo", traceId: "relay", producer: "telemetry" });
+    await publisher.publish(EventTopic.TelemetryThresholdBreached, {
+      parcelId: "P-retry",
+      metric: "soilMoisture",
+      value: 12,
+      threshold: 30,
+      direction: "below",
+      occurredAt: "2026-11-05T00:00:00.000Z",
+    });
+
+    let attempts = 0;
+    let failing = true;
+    const errors: string[] = [];
+    const consumer = new EventLogConsumer({
+      group: "message-service",
+      store,
+      dispatcher: dispatcher(),
+      topics: [EventTopic.TelemetryThresholdBreached],
+      onError: (_topic, error) => errors.push(error.message),
+    });
+    consumer.subscribe(EventTopic.TelemetryThresholdBreached, async () => {
+      attempts += 1;
+      if (failing) throw new Error("下游持续不可用");
+    });
+
+    expect(await consumer.pollOnce()).toBe(0);
+    expect(attempts).toBe(3);
+    expect(errors).toEqual(["下游持续不可用"]);
+    expect(await store.readOffset("message-service", EventTopic.TelemetryThresholdBreached)).toBe(0);
+
+    failing = false;
+    expect(await consumer.pollOnce()).toBe(1);
+    expect(attempts).toBe(4);
+    expect(await store.readOffset("message-service", EventTopic.TelemetryThresholdBreached)).toBe(1);
+  });
+
+  it("位点写入失败时保持本轮游标，恢复后补写位点", async () => {
+    class FlakyOffsetStore extends InMemoryEventLogStore {
+      failNext = true;
+
+      override async writeOffset(group: string, topic: EventTopicValue, seq: number): Promise<void> {
+        if (this.failNext) {
+          this.failNext = false;
+          throw new Error("offset unavailable");
+        }
+        await super.writeOffset(group, topic, seq);
+      }
+    }
+
+    const store = new FlakyOffsetStore();
+    const publisher = new EventLogPublisher(store, { tenantId: "tenant-demo", traceId: "relay", producer: "telemetry" });
+    await publisher.publish(EventTopic.TelemetryThresholdBreached, {
+      parcelId: "P-offset",
+      metric: "soilMoisture",
+      value: 12,
+      threshold: 30,
+      direction: "below",
+      occurredAt: "2026-11-05T00:00:00.000Z",
+    });
+
+    let calls = 0;
+    const errors: string[] = [];
+    const consumer = new EventLogConsumer({
+      group: "message-service",
+      store,
+      dispatcher: dispatcher(),
+      topics: [EventTopic.TelemetryThresholdBreached],
+      onError: (_topic, error) => errors.push(error.message),
+    });
+    consumer.subscribe(EventTopic.TelemetryThresholdBreached, async () => {
+      calls += 1;
+    });
+
+    expect(await consumer.pollOnce()).toBe(0);
+    expect(calls).toBe(1);
+    expect(errors).toEqual(["offset unavailable"]);
+    expect(await store.readOffset("message-service", EventTopic.TelemetryThresholdBreached)).toBe(0);
+
+    expect(await consumer.pollOnce()).toBe(1);
+    expect(calls).toBe(1);
     expect(await store.readOffset("message-service", EventTopic.TelemetryThresholdBreached)).toBe(1);
   });
 

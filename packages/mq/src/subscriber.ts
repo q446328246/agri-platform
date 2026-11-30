@@ -84,6 +84,7 @@ export class EventDispatcher implements EventSubscriber {
         for (const handler of list) {
           await handler(event as DomainEvent<unknown>);
         }
+        await this.idempotency.mark(event.eventId);
         return;
       } catch (error) {
         const err = error instanceof Error ? error : new Error(String(error));
@@ -91,9 +92,11 @@ export class EventDispatcher implements EventSubscriber {
         if (attempt >= this.retry.maxAttempts) {
           if (this.retry.deadLetterAfterMaxAttempts && this.deadLetter) {
             await this.deadLetter(event, err);
+            await this.idempotency.mark(event.eventId);
+            return;
           }
-          // 转入死信后不再抛出，避免阻塞后续事件
-          return;
+          // 未持久转入死信时继续抛出，消费循环才不会提交该事件的位点
+          throw err;
         }
         await sleep(backoffDelay(attempt, this.retry));
       }

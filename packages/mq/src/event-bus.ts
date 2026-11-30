@@ -312,8 +312,8 @@ export class EventLogConsumer implements EventSubscriber {
           if (batch.length === 0) break;
           for (const entry of batch) {
             await this.dispatcher.dispatch(entry.event);
-            this.offsets.set(topic, entry.seq);
             await this.store.writeOffset(this.group, topic, entry.seq);
+            this.offsets.set(topic, entry.seq);
             handled += 1;
           }
           if (batch.length < this.batchSize) break;
