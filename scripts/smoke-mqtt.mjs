@@ -42,6 +42,30 @@ function waitFor(client, event, timeoutMs = 10_000) {
   });
 }
 
+function waitForReceipt(client, commandId, topic, timeoutMs = 10_000) {
+  return new Promise((resolve, reject) => {
+    const finish = (callback, value) => {
+      clearTimeout(timer);
+      client.off("message", onMessage);
+      client.off("error", onError);
+      callback(value);
+    };
+    const onMessage = (receivedTopic, payload) => {
+      if (receivedTopic !== topic) return;
+      try {
+        const receipt = JSON.parse(String(payload));
+        if (receipt.commandId === commandId) finish(resolve, receipt);
+      } catch (error) {
+        finish(reject, error);
+      }
+    };
+    const onError = (error) => finish(reject, error);
+    const timer = setTimeout(() => finish(reject, new Error("Timed out waiting for MQTT command receipt")), timeoutMs);
+    client.on("message", onMessage);
+    client.on("error", onError);
+  });
+}
+
 async function waitUntil(predicate, label, timeoutMs = 10_000) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
@@ -145,22 +169,20 @@ try {
   await database.query(
     `INSERT INTO control_commands (id, tenant_id, device_id, plot_code, operator_id, type, parameters, status, origin, reason, created_at)
      VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, 'QUEUED', 'MANUAL', $8, now())`,
-    [commandId, tenantId, deviceId, "P-SMOKE-MQTT", "smoke-mqtt", "PAUSE", JSON.stringify({}), "MQTT 全链路传输冒烟（不启动作业）"],
+    [commandId, tenantId, deviceId, "P-SMOKE-MQTT", "smoke-mqtt", "ESTOP", JSON.stringify({}), "MQTT 全链路传输冒烟（不启动作业）"],
   );
+  const receivedReceipt = waitForReceipt(service, commandId, deviceReceiptTopic);
   const receivedCommand = waitFor(device, "message", 15_000).then(([topic, payload]) => {
     assert(topic === commandTopic, "Command arrived on an unexpected topic");
     return JSON.parse(String(payload));
   });
   assert((await receivedCommand).id === commandId, "Control command did not survive the MQTT relay");
 
-  const receivedReceipt = waitFor(service, "message").then(([topic, payload]) => {
-    assert(topic === deviceReceiptTopic, "Receipt arrived on an unexpected topic");
-    return JSON.parse(String(payload));
-  });
-  await publish(device, deviceReceiptTopic, { commandId, status: "ACKED", runId });
-  assert((await receivedReceipt).commandId === commandId, "Receipt payload did not survive relay");
+  const receipt = await receivedReceipt;
+  assert(receipt.status === "DONE", `Unexpected receipt status: ${receipt.status}`);
+  assert(receipt.result?.confirmed === true, "ESTOP receipt did not confirm the device stopped");
   await waitUntil(
-    async () => (await database.query("SELECT status FROM control_commands WHERE tenant_id = $1 AND id = $2", [tenantId, commandId])).rows[0]?.status === "ACKED",
+    async () => (await database.query("SELECT status FROM control_commands WHERE tenant_id = $1 AND id = $2", [tenantId, commandId])).rows[0]?.status === "DONE",
     "MQTT receipt to reach control-service",
   );
 

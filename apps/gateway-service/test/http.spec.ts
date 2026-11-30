@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Server } from "node:http";
 import { createServer } from "node:http";
 import { createGatewayHttpServer } from "../src/http.js";
@@ -14,6 +14,7 @@ async function start(server: Server): Promise<string> {
 }
 
 afterEach(async () => {
+  vi.unstubAllEnvs();
   await Promise.all(servers.splice(0).map((server) => new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()))));
 });
 
@@ -126,20 +127,23 @@ describe("gateway 鉴权", () => {
     const seen: Array<{ deviceToken?: string | undefined }> = [];
     const upstream = await start(createServer((request, response) => {
       response.writeHead(200, { "content-type": "application/json" });
-      response.end(JSON.stringify({ deviceToken: request.headers["x-device-token"] ?? null, userId: request.headers["x-user-id"] ?? null }));
+      response.end(JSON.stringify({ deviceToken: request.headers["x-device-token"] ?? null, userId: request.headers["x-user-id"] ?? null, tenantId: request.headers["x-tenant-id"] ?? null }));
     }));
     const gateway = await start(createGatewayHttpServer({
       routes: [{ prefix: "/api/v1/telemetry", target: upstream }],
       authorizer: {
         authorize: async (input) => {
           seen.push({ deviceToken: input.deviceToken });
-          return input.deviceToken === "device-secret" ? { allowed: true, session: null } : { allowed: false, status: 401, message: "设备回调凭证无效" };
+          return input.deviceToken === "device-secret" ? {
+            allowed: true,
+            session: { userId: "device-callback", tenantId: "tenant-credential", username: "device-callback", name: "设备回调", roles: [], permissions: [] },
+          } : { allowed: false, status: 401, message: "设备回调凭证无效" };
         },
       },
     }));
-    const ok = await fetch(`${gateway}/api/v1/telemetry/report`, { method: "POST", headers: { "content-type": "application/json", "x-device-token": "device-secret" }, body: JSON.stringify({ deviceId: "dev-1", metric: "soilMoisture", value: 20 }) });
+    const ok = await fetch(`${gateway}/api/v1/telemetry/report`, { method: "POST", headers: { "content-type": "application/json", "x-device-token": "device-secret", "x-tenant-id": "tenant-forged" }, body: JSON.stringify({ deviceId: "dev-1", metric: "soilMoisture", value: 20 }) });
     expect(ok.status).toBe(200);
-    expect(await ok.json()).toMatchObject({ deviceToken: "device-secret", userId: "" });
+    expect(await ok.json()).toMatchObject({ deviceToken: "device-secret", userId: "device-callback", tenantId: "tenant-credential" });
     expect(seen).toEqual([{ deviceToken: "device-secret" }]);
 
     const denied = await fetch(`${gateway}/api/v1/telemetry/report`, { method: "POST", headers: { "content-type": "application/json", "x-device-token": "wrong" }, body: "{}" });

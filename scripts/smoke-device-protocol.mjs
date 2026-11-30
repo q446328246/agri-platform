@@ -310,6 +310,7 @@ try {
     FIELD_GATEWAY_ENABLED: "1",
     FIELD_GATEWAY_INTERVAL_MS: String(TICK_MS),
     CONTROL_SERVICE_URL: `http://127.0.0.1:${CTRL}`,
+    IOT_MQTT_ENABLED: "false",
   });
   await waitHealth(CTRL, "control");
   await waitHealth(IOT, "iot");
@@ -415,13 +416,16 @@ try {
   const planResponse = await request(ctrl("/control/irrigation-plans"), "POST", { zones: [ZONE], flowM3h: FLOW_M3H }, MANUAL_HEADERS);
   assert(planResponse.status === 200 || planResponse.status === 201, `方案预演异常：${planResponse.status} ${JSON.stringify(planResponse)}`);
   const targetVolume = planResponse.data.totalWaterVolume;
+  const targetDuration = planResponse.data.totalDurationMin;
   assert(targetVolume > 0 && targetVolume < FLOW_PER_READ_M3, `计划用水量 ${targetVolume} 不在一次计量 ${FLOW_PER_READ_M3} 之内，收口会拖轮次`);
+  assert(targetDuration > 0 && Number.isFinite(targetDuration), `计划作业时长无效：${targetDuration}`);
 
   const writesBeforeIrrigation = slave.mark();
   const irrigation = await sendCommand({ deviceId: device.id, type: "IRRIGATION", reason: "现场协议冒烟：灌溉", parameters: { zones: [ZONE], flowM3h: FLOW_M3H } });
   assert(irrigation.parameters?.plan?.totalWaterVolume === targetVolume, `入队未带上现算的执行包络：${JSON.stringify(irrigation.parameters?.plan)}`);
+  assert(irrigation.parameters?.plan?.totalDurationMin === targetDuration, `入队未带上硬时长上限：${JSON.stringify(irrigation.parameters?.plan)}`);
   const done = await waitCommand(irrigation.id, ["DONE", "FAILED"]);
-  assert(done.status === "DONE", `灌溉指令未正常结单：${done.status} ${done.receiptMessage ?? ""}`);
+  assert(done.status === "DONE", `灌溉指令未正常结单：${done.status} ${done.receiptMessage ?? ""}；参数 ${JSON.stringify(done.parameters)}`);
   const irrigationWrites = slave.writesSince(writesBeforeIrrigation);
   assert(slave.state.unitIds.has(device.binding.unitId), `从站没收到单元标识 ${device.binding.unitId} 的报文：${JSON.stringify([...slave.state.unitIds])}`);
   assert(

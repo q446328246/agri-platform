@@ -53,9 +53,41 @@ export function configuredDeviceToken(): string {
   return (process.env.DEVICE_CALLBACK_TOKEN ?? "").trim();
 }
 
+function configuredDeviceCallbackTokens(): Array<{ tenantId: string; token: string }> {
+  const configured: Array<{ tenantId: string; token: string }> = [];
+  const legacyToken = configuredDeviceToken();
+  if (legacyToken) configured.push({ tenantId: process.env.TENANT_ID?.trim() || "tenant-demo", token: legacyToken });
+  const raw = process.env.DEVICE_CALLBACK_TOKENS?.trim();
+  if (!raw) return configured;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return configured;
+    for (const [tenantId, token] of Object.entries(parsed)) {
+      if (tenantId.trim() && typeof token === "string" && token.trim()) configured.push({ tenantId: tenantId.trim(), token: token.trim() });
+    }
+  } catch {
+    return configured;
+  }
+  return configured;
+}
+
+/** 解析回调凭证所属租户；多租户部署用 DEVICE_CALLBACK_TOKENS 的 JSON 映射登记令牌。 */
+export function configuredDeviceCallbackTenant(headerValue: string | undefined): string | undefined {
+  const supplied = headerValue ?? "";
+  for (const credential of configuredDeviceCallbackTokens()) {
+    if (constantTimeEquals(supplied, credential.token)) return credential.tenantId;
+  }
+  return undefined;
+}
+
 /** 请求头里的设备回调凭证是否有效 */
 export function isDeviceCallbackAuthorized(headerValue: string | undefined): boolean {
-  return constantTimeEquals(headerValue ?? "", configuredDeviceToken());
+  return configuredDeviceCallbackTenant(headerValue) !== undefined;
+}
+
+/** 回调凭证是否属于指定租户，防止跨租户冒用。 */
+export function isDeviceCallbackAuthorizedForTenant(headerValue: string | undefined, tenantId: string): boolean {
+  return configuredDeviceCallbackTenant(headerValue) === tenantId.trim();
 }
 
 /**

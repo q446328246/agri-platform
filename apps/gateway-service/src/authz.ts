@@ -1,5 +1,5 @@
 import { hasPermission, mergePermissions } from "@agri/contracts";
-import { constantTimeEquals } from "@agri/shared";
+import { configuredDeviceCallbackTenant, constantTimeEquals } from "@agri/shared";
 
 /**
  * 网关鉴权。
@@ -53,6 +53,7 @@ const ROUTE_PERMISSIONS: Array<{ prefix: string; read: string; write: string }> 
   { prefix: "/api/v1/farm-tasks", read: "operation:read", write: "operation:write" },
   { prefix: "/api/v1/operations", read: "operation:read", write: "operation:write" },
   { prefix: "/api/v1/control", read: "device:read", write: "device:control" },
+  { prefix: "/api/v1/tractor", read: "tractor:read", write: "tractor:write" },
   { prefix: "/api/v1/decision", read: "decision:read", write: "decision:write" },
   { prefix: "/api/v1/finance", read: "finance:read", write: "finance:write" },
   { prefix: "/api/v1/trace", read: "trace:read", write: "trace:write" },
@@ -226,11 +227,25 @@ export function createGatewayAuthorizer(options: GatewayAuthorizerOptions): Gate
     async authorize(input) {
       const rule = resolveRouteRule(input.method, input.pathname);
       if (rule.kind === "public") return { allowed: true, session: null };
-      // 回调优先认设备凭证；凭证错误直接拒绝，不再回退用户身份，避免拿用户令牌试探设备通道
+      // 回调优先认设备凭证；凭证错误直接拒绝，不再回退用户身份，避免拿用户令牌试探设备通道。
+      // 回调身份必须携带租户，网关据此覆盖客户端自报的 x-tenant-id。
       if (rule.kind === "callback" && input.deviceToken) {
-        return constantTimeEquals(input.deviceToken, deviceCallbackToken)
-          ? { allowed: true, session: null }
-          : { allowed: false, status: 401, message: "设备回调凭证无效" };
+        const callbackTenant = configuredDeviceCallbackTenant(input.deviceToken)
+          ?? (options.deviceCallbackToken !== undefined && constantTimeEquals(input.deviceToken, deviceCallbackToken)
+            ? process.env.TENANT_ID?.trim() || "tenant-demo"
+            : undefined);
+        if (!callbackTenant) return { allowed: false, status: 401, message: "设备回调凭证无效" };
+        return {
+          allowed: true,
+          session: {
+            userId: "device-callback",
+            tenantId: callbackTenant,
+            username: "device-callback",
+            name: "设备回调",
+            roles: [],
+            permissions: [],
+          },
+        };
       }
       const token = bearerToken(input.authorization);
       if (!token) return { allowed: false, status: 401, message: "未登录或登录已失效" };

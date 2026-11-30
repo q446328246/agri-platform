@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { IncomingMessage } from "node:http";
 import type { AuthzPolicy } from "../src/authz.js";
-import { authorizeRequest, authzGuardEnabled, constantTimeEquals, identityHeaders, isDeviceCallbackAuthorized } from "../src/authz.js";
+import { authorizeRequest, authzGuardEnabled, configuredDeviceCallbackTenant, constantTimeEquals, identityHeaders, isDeviceCallbackAuthorized, isDeviceCallbackAuthorizedForTenant } from "../src/authz.js";
 
 const policy: AuthzPolicy = {
   read: "plot:read",
@@ -78,6 +78,25 @@ describe("设备回调凭证", () => {
     // 人工田间核查：无设备凭证时按用户写权限放行
     expect(authorizeRequest(request("POST", "/api/v1/telemetry/pest-events", { "x-user-id": "user-1", "x-permissions": "telemetry:write" }), callbackPolicy)).toBeNull();
     expect(authorizeRequest(request("POST", "/api/v1/telemetry/pest-events", { "x-user-id": "user-1", "x-permissions": "telemetry:read" }), callbackPolicy)).toEqual({ status: 403, message: "无权限执行该操作（需要 telemetry:write）" });
+  });
+
+  it("多租户回调凭证按登记映射解析，且不能跨租户使用", () => {
+    vi.stubEnv("DEVICE_CALLBACK_TOKEN", "legacy-device-secret");
+    vi.stubEnv("TENANT_ID", "tenant-legacy");
+    vi.stubEnv("DEVICE_CALLBACK_TOKENS", JSON.stringify({ "tenant-a": "device-a-secret", "tenant-b": "device-b-secret" }));
+    expect(configuredDeviceCallbackTenant("device-a-secret")).toBe("tenant-a");
+    expect(configuredDeviceCallbackTenant("device-b-secret")).toBe("tenant-b");
+    expect(configuredDeviceCallbackTenant("legacy-device-secret")).toBe("tenant-legacy");
+    expect(isDeviceCallbackAuthorizedForTenant("device-a-secret", "tenant-a")).toBe(true);
+    expect(isDeviceCallbackAuthorizedForTenant("device-a-secret", "tenant-b")).toBe(false);
+    expect(configuredDeviceCallbackTenant("wrong")).toBeUndefined();
+  });
+
+  it("无效多租户映射不会误放行，但仍保留合法旧凭证", () => {
+    vi.stubEnv("DEVICE_CALLBACK_TOKEN", "legacy-device-secret");
+    vi.stubEnv("DEVICE_CALLBACK_TOKENS", "{invalid-json");
+    expect(configuredDeviceCallbackTenant("legacy-device-secret")).toBeTruthy();
+    expect(configuredDeviceCallbackTenant("anything")).toBeUndefined();
   });
 
   it("未配置凭证时设备通道关闭，空凭证永不放行", () => {

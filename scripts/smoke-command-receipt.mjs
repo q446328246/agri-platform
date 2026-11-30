@@ -67,7 +67,7 @@ const ctrl = start("control", "apps/control-service/dist/main.js", {
 });
 const trc = start("trace", "apps/trace-service/dist/main.js", { PORT: String(TRC), TRACE_POLL_INTERVAL_MS: "200" });
 const msg = start("message", "apps/message-service/dist/main.js", { PORT: String(MSG), MESSAGE_POLL_INTERVAL_MS: "200" });
-const iot = start("iot", "apps/iot-service/dist/main.js", { PORT: String(IOT), IOT_MQTT_ENABLED: "false" });
+const iot = start("iot", "apps/iot-service/dist/main.js", { PORT: String(IOT), IOT_MQTT_ENABLED: "false", FIELD_GATEWAY_ENABLED: "false" });
 
 async function waitHealth(port, name) {
   for (let i = 0; i < 100; i += 1) {

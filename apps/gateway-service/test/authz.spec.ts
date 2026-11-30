@@ -1,5 +1,9 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { bearerToken, createGatewayAuthorizer, resolveRouteRule } from "../src/authz.js";
+
+afterEach(() => {
+  vi.unstubAllEnvs();
+});
 
 describe("网关路由鉴权策略", () => {
   it("登录与健康检查为公开路径，设备与算法回调走回调凭证", () => {
@@ -30,6 +34,10 @@ describe("网关路由鉴权策略", () => {
     expect(resolveRouteRule("GET", "/api/v1/zones/map")).toEqual({ kind: "permission", code: "plot:read" });
     expect(resolveRouteRule("POST", "/api/v1/zones/ZONE-01/plots")).toEqual({ kind: "permission", code: "plot:write" });
     expect(resolveRouteRule("POST", "/api/v1/control/commands")).toEqual({ kind: "permission", code: "device:control" });
+    // 拖拉机作业与服务侧 policy 同口径：查询用 tractor:read，下发/暂停/恢复用 tractor:write
+    expect(resolveRouteRule("GET", "/api/v1/tractor/jobs/")).toEqual({ kind: "permission", code: "tractor:read" });
+    expect(resolveRouteRule("POST", "/api/v1/tractor/jobs")).toEqual({ kind: "permission", code: "tractor:write" });
+    expect(resolveRouteRule("POST", "/api/v1/tractor/jobs/job-1/resume")).toEqual({ kind: "permission", code: "tractor:write" });
     // 设备通道（领取下发与执行回执）按回调凭证放行，与遥测上报、视频 AI 回调同一套
     expect(resolveRouteRule("POST", "/api/v1/control/device/dispatch")).toEqual({ kind: "callback", write: "device:control" });
     expect(resolveRouteRule("POST", "/api/v1/control/device/receipt")).toEqual({ kind: "callback", write: "device:control" });
@@ -142,6 +150,22 @@ describe("网关鉴权解析", () => {
     });
   });
 
+  it("拖拉机 GET/POST 分别要求读/写权限", async () => {
+    const { fetchImpl } = stubFetch({ sessions: {
+      "token-reader": { userId: "user-reader", tenantId: "tenant-demo", username: "reader", name: "查询员", roles: [], permissions: ["tractor:read"] },
+      "token-writer": { userId: "user-writer", tenantId: "tenant-demo", username: "writer", name: "操作员", roles: [], permissions: ["tractor:write"] },
+    } });
+    const instance = authorizer(fetchImpl);
+    expect(await instance.authorize({ method: "GET", pathname: "/api/v1/tractor/jobs", authorization: "Bearer token-reader" })).toMatchObject({ allowed: true });
+    expect(await instance.authorize({ method: "POST", pathname: "/api/v1/tractor/jobs", authorization: "Bearer token-reader" })).toEqual({
+      allowed: false, status: 403, message: "无权限执行该操作（需要 tractor:write）",
+    });
+    expect(await instance.authorize({ method: "POST", pathname: "/api/v1/tractor/jobs/job-1/resume", authorization: "Bearer token-writer" })).toMatchObject({ allowed: true });
+    expect(await instance.authorize({ method: "GET", pathname: "/api/v1/tractor/jobs", authorization: "Bearer token-writer" })).toEqual({
+      allowed: false, status: 403, message: "无权限执行该操作（需要 tractor:read）",
+    });
+  });
+
   it("短时缓存会话，避免每个请求都回查", async () => {
     const { fetchImpl, calls } = stubFetch();
     const instance = authorizer(fetchImpl);
@@ -221,11 +245,27 @@ describe("设备/算法回调鉴权", () => {
     return createGatewayAuthorizer({ authServiceUrl: "http://auth", platformServiceUrl: "http://platform", internalToken: "test-internal", deviceCallbackToken, fetchImpl });
   }
 
-  it("有效设备凭证直接放行且不回查认证服务", async () => {
+  it("有效设备凭证直接放行且注入凭证所属租户", async () => {
+    vi.stubEnv("TENANT_ID", "tenant-callback");
     const { fetchImpl, calls } = stubFetch();
     for (const pathname of ["/api/v1/telemetry/report", "/api/v1/telemetry/pest-events", "/api/v1/video/ai-events"]) {
-      expect(await callbackAuthorizer(fetchImpl).authorize({ method: "POST", pathname, deviceToken: "device-secret" })).toEqual({ allowed: true, session: null });
+      expect(await callbackAuthorizer(fetchImpl).authorize({ method: "POST", pathname, deviceToken: "device-secret" })).toEqual({
+        allowed: true,
+        session: { userId: "device-callback", tenantId: "tenant-callback", username: "device-callback", name: "设备回调", roles: [], permissions: [] },
+      });
     }
+    expect(calls).toHaveLength(0);
+  });
+
+  it("多租户凭证映射为可信会话租户，错误凭证直接拒绝", async () => {
+    vi.stubEnv("TENANT_ID", "tenant-legacy");
+    vi.stubEnv("DEVICE_CALLBACK_TOKEN", "");
+    vi.stubEnv("DEVICE_CALLBACK_TOKENS", JSON.stringify({ "tenant-a": "device-a-secret", "tenant-b": "device-b-secret" }));
+    const { fetchImpl, calls } = stubFetch();
+    const instance = createGatewayAuthorizer({ authServiceUrl: "http://auth", platformServiceUrl: "http://platform", internalToken: "test-internal", deviceCallbackToken: "legacy-secret", fetchImpl });
+    expect(await instance.authorize({ method: "POST", pathname: "/api/v1/control/device/dispatch", deviceToken: "device-a-secret" })).toMatchObject({ allowed: true, session: { tenantId: "tenant-a" } });
+    expect(await instance.authorize({ method: "POST", pathname: "/api/v1/control/device/dispatch", deviceToken: "legacy-secret" })).toMatchObject({ allowed: true, session: { tenantId: "tenant-legacy" } });
+    expect(await instance.authorize({ method: "POST", pathname: "/api/v1/control/device/dispatch", deviceToken: "wrong" })).toEqual({ allowed: false, status: 401, message: "设备回调凭证无效" });
     expect(calls).toHaveLength(0);
   });
 
