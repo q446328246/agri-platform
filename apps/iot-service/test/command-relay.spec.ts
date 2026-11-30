@@ -224,6 +224,73 @@ describe("MQTT 指令中继（B2）", () => {
     expect(await deliveries.due(Date.now(), 10)).toEqual([]);
   });
 
+  it("发布租约未过期时，另一个中继实例不会重复发布", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date("2026-11-24T00:00:00.000Z"));
+      const deliveries = new InMemoryMqttDeliveryRepository();
+      await deliveries.enqueueOutbound({
+        tenantId: "tenant-demo", deviceNo: BASE_DEVICE.deviceNo, deviceId: BASE_DEVICE.id,
+        topic: "agri/tenant-demo/DZ-T-001/command", payload: QUEUED_COMMAND,
+      });
+      let release!: () => void;
+      let started!: () => void;
+      const publishGate = new Promise<void>((resolve) => { release = resolve; });
+      const startedGate = new Promise<void>((resolve) => { started = resolve; });
+      const firstPublish = vi.fn(async () => {
+        started();
+        await publishGate;
+        return true;
+      });
+      const secondPublish = vi.fn(async () => true);
+      const common = {
+        devices: new InMemoryDeviceRepository([BASE_DEVICE]), deliveries,
+        controlUrl: "http://control.test", tenantId: "tenant-demo", publishLeaseMs: 30_000,
+        fetchImpl: makeFetch([], []),
+      };
+      const first = createMqttCommandRelay({ ...common, publishCommand: firstPublish });
+      const second = createMqttCommandRelay({ ...common, publishCommand: secondPublish });
+
+      const firstTick = first.tick();
+      await startedGate;
+      await second.tick();
+      expect(secondPublish).not.toHaveBeenCalled();
+      release();
+      await firstTick;
+      expect(firstPublish).toHaveBeenCalledTimes(1);
+      expect(await deliveries.due(Date.now(), 10)).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("进程在发布租约内退出，重启后等租约到期才补发", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date("2026-11-24T00:00:00.000Z"));
+      const deliveries = new InMemoryMqttDeliveryRepository();
+      await deliveries.enqueueOutbound({
+        tenantId: "tenant-demo", deviceNo: BASE_DEVICE.deviceNo, deviceId: BASE_DEVICE.id,
+        topic: "agri/tenant-demo/DZ-T-001/command", payload: QUEUED_COMMAND,
+      });
+      await deliveries.claimPublish("out-cmd-1", "dead-process", Date.now(), 30_000);
+      const publishCommand = vi.fn(async () => true);
+      const relay = createMqttCommandRelay({
+        devices: new InMemoryDeviceRepository([BASE_DEVICE]), deliveries,
+        controlUrl: "http://control.test", tenantId: "tenant-demo", publishCommand,
+        publishLeaseMs: 30_000, fetchImpl: makeFetch([], []),
+      });
+
+      await relay.tick();
+      expect(publishCommand).not.toHaveBeenCalled();
+      vi.setSystemTime(new Date("2026-11-24T00:00:30.100Z"));
+      await relay.tick();
+      expect(publishCommand).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("没有 MQTT 设备时不轮询控制服务", async () => {
     const captured: CapturedRequest[] = [];
     const relay = createMqttCommandRelay({

@@ -16,6 +16,8 @@ export interface MqttDelivery {
   status: MqttDeliveryStatus;
   attempts: number;
   nextAttemptAt: string;
+  publishLeaseUntil?: string;
+  publishAttempts?: number;
   lastError?: string;
   createdAt: string;
 }
@@ -29,12 +31,15 @@ export interface MqttDeliveryRepository {
   enqueueInbound(input: Omit<MqttDelivery, "id" | "status" | "attempts" | "nextAttemptAt" | "createdAt">, options?: MqttInboundOptions): Promise<MqttDelivery>;
   enqueueOutbound(input: Omit<MqttDelivery, "id" | "direction" | "status" | "attempts" | "nextAttemptAt" | "createdAt">): Promise<MqttDelivery>;
   due(nowMs: number, limit: number): Promise<MqttDelivery[]>;
+  claimPublish(id: string, owner: string, nowMs: number, leaseMs: number): Promise<MqttDelivery | null>;
+  publishFailed(id: string, owner: string, error: string, nowMs: number): Promise<void>;
+  publishConfirmed(id: string, owner: string): Promise<void>;
   fail(id: string, error: string, nowMs: number): Promise<void>;
   complete(id: string): Promise<void>;
   cleanup(nowMs: number, limit: number): Promise<void>;
 }
 
-const COLUMNS = "id, direction, tenant_id, device_no, device_id, topic, payload, status, attempts, next_attempt_at, last_error, created_at";
+const COLUMNS = "id, direction, tenant_id, device_no, device_id, topic, payload, status, attempts, next_attempt_at, publish_lease_until, publish_attempts, last_error, created_at";
 
 function digest(topic: string, payload: string): string {
   return createHash("sha256").update(`${topic}\n${payload}`).digest("hex");
@@ -67,6 +72,8 @@ function toRecord(row: Record<string, unknown>): MqttDelivery {
     status: row.status as MqttDeliveryStatus,
     attempts: Number(row.attempts ?? 0),
     nextAttemptAt: toIso(row.next_attempt_at),
+    ...(row.publish_lease_until === null || row.publish_lease_until === undefined ? {} : { publishLeaseUntil: toIso(row.publish_lease_until) }),
+    publishAttempts: Number(row.publish_attempts ?? 0),
     ...(row.last_error === null || row.last_error === undefined ? {} : { lastError: String(row.last_error) }),
     createdAt: toIso(row.created_at),
   };
@@ -124,6 +131,42 @@ export class SqlMqttDeliveryRepository implements MqttDeliveryRepository {
     return rows.map(toRecord);
   }
 
+  async claimPublish(id: string, owner: string, nowMs: number, leaseMs: number): Promise<MqttDelivery | null> {
+    const leaseUntil = new Date(nowMs + leaseMs).toISOString();
+    const claimed = await this.client.$executeRawUnsafe(
+      `UPDATE mqtt_deliveries
+          SET publish_lease_owner = $2,
+              publish_lease_until = $3::timestamptz,
+              publish_attempts = publish_attempts + 1
+        WHERE id = $1 AND direction = 'OUTBOUND' AND status = 'PENDING' AND next_attempt_at <= $4::timestamptz
+          AND (publish_lease_until IS NULL OR publish_lease_until <= $4::timestamptz)`,
+      id, owner, leaseUntil, new Date(nowMs).toISOString(),
+    );
+    if (!claimed) return null;
+    const rows = await this.client.$queryRawUnsafe<Record<string, unknown>[]>(`SELECT ${COLUMNS} FROM mqtt_deliveries WHERE id = $1 AND publish_lease_owner = $2`, id, owner);
+    return rows[0] ? toRecord(rows[0]) : null;
+  }
+
+  async publishFailed(id: string, owner: string, error: string, nowMs: number): Promise<void> {
+    await this.client.$executeRawUnsafe(
+      `UPDATE mqtt_deliveries
+          SET attempts = attempts + 1,
+              next_attempt_at = $3::timestamptz + LEAST(INTERVAL '30 seconds', INTERVAL '1 second' * power(2, LEAST(attempts + 1, 5))),
+              publish_lease_owner = NULL,
+              publish_lease_until = NULL,
+              last_error = $4
+        WHERE id = $1 AND publish_lease_owner = $2 AND direction = 'OUTBOUND' AND status = 'PENDING'`,
+      id, owner, new Date(nowMs).toISOString(), error.slice(0, 1000),
+    );
+  }
+
+  async publishConfirmed(id: string, owner: string): Promise<void> {
+    await this.client.$executeRawUnsafe(
+      `DELETE FROM mqtt_deliveries WHERE id = $1 AND publish_lease_owner = $2 AND direction = 'OUTBOUND'`,
+      id, owner,
+    );
+  }
+
   async fail(id: string, error: string, nowMs: number): Promise<void> {
     await this.client.$executeRawUnsafe(
       `UPDATE mqtt_deliveries
@@ -162,6 +205,8 @@ export class SqlMqttDeliveryRepository implements MqttDeliveryRepository {
 export class InMemoryMqttDeliveryRepository implements MqttDeliveryRepository {
   private readonly rows = new Map<string, MqttDelivery>();
   private readonly packetKeys = new Map<string, string>();
+  private readonly publishOwners = new Map<string, string>();
+  private readonly publishAttempts = new Map<string, number>();
 
   async enqueueInbound(input: Omit<MqttDelivery, "id" | "status" | "attempts" | "nextAttemptAt" | "createdAt">, options?: MqttInboundOptions): Promise<MqttDelivery> {
     const packetKey = inboundKey(input, options);
@@ -190,12 +235,43 @@ export class InMemoryMqttDeliveryRepository implements MqttDeliveryRepository {
         status: "PENDING",
         attempts: existing.attempts,
         nextAttemptAt: existing.nextAttemptAt,
+        ...(existing.publishLeaseUntil === undefined ? {} : { publishLeaseUntil: existing.publishLeaseUntil }),
+        publishAttempts: existing.publishAttempts ?? 0,
         createdAt: existing.createdAt,
       };
       this.rows.set(id, structuredClone(updated));
       return structuredClone(updated);
     }
     return this.put({ ...input, id, direction: "OUTBOUND", status: "PENDING", attempts: 0, nextAttemptAt: new Date().toISOString(), createdAt: new Date().toISOString() });
+  }
+
+  async claimPublish(id: string, owner: string, nowMs: number, leaseMs: number): Promise<MqttDelivery | null> {
+    const row = this.rows.get(id);
+    if (!row || row.direction !== "OUTBOUND" || row.status !== "PENDING" || Date.parse(row.nextAttemptAt) > nowMs) return null;
+    if (row.publishLeaseUntil !== undefined && Date.parse(row.publishLeaseUntil) > nowMs) return null;
+    this.publishOwners.set(id, owner);
+    const attempts = (this.publishAttempts.get(id) ?? 0) + 1;
+    this.publishAttempts.set(id, attempts);
+    row.publishLeaseUntil = new Date(nowMs + leaseMs).toISOString();
+    row.publishAttempts = attempts;
+    return structuredClone(row);
+  }
+
+  async publishFailed(id: string, owner: string, error: string, nowMs: number): Promise<void> {
+    const row = this.rows.get(id);
+    if (!row || this.publishOwners.get(id) !== owner || row.status !== "PENDING") return;
+    row.attempts += 1;
+    row.nextAttemptAt = retryAt(row.attempts, nowMs);
+    row.lastError = error.slice(0, 1000);
+    this.publishOwners.delete(id);
+    delete row.publishLeaseUntil;
+  }
+
+  async publishConfirmed(id: string, owner: string): Promise<void> {
+    if (this.publishOwners.get(id) !== owner) return;
+    this.rows.delete(id);
+    this.publishOwners.delete(id);
+    this.publishAttempts.delete(id);
   }
 
   private put(row: MqttDelivery): MqttDelivery {
@@ -208,7 +284,7 @@ export class InMemoryMqttDeliveryRepository implements MqttDeliveryRepository {
   async due(nowMs: number, limit: number): Promise<MqttDelivery[]> {
     return [...this.rows.values()]
       .filter((row) => row.status === "PENDING" && Date.parse(row.nextAttemptAt) <= nowMs)
-      .sort((a, b) => a.nextAttemptAt.localeCompare(b.nextAttemptAt) || a.id.localeCompare(b.id))
+      .sort((a, b) => a.nextAttemptAt.localeCompare(b.nextAttemptAt) || a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id))
       .slice(0, limit)
       .map((row) => structuredClone(row));
   }
@@ -224,8 +300,11 @@ export class InMemoryMqttDeliveryRepository implements MqttDeliveryRepository {
   async complete(id: string): Promise<void> {
     const row = this.rows.get(id);
     if (!row) return;
-    if (row.direction === "OUTBOUND") this.rows.delete(id);
-    else row.status = "DONE";
+    if (row.direction === "OUTBOUND") {
+      this.rows.delete(id);
+      this.publishOwners.delete(id);
+      this.publishAttempts.delete(id);
+    } else row.status = "DONE";
   }
 
   async cleanup(nowMs: number, limit: number): Promise<void> {
@@ -235,5 +314,8 @@ export class InMemoryMqttDeliveryRepository implements MqttDeliveryRepository {
       .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
       .slice(0, limit)
       .forEach((row) => this.rows.delete(row.id));
+    for (const [key, id] of this.packetKeys) {
+      if (!this.rows.has(id)) this.packetKeys.delete(key);
+    }
   }
 }

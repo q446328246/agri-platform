@@ -1,3 +1,5 @@
+import { randomUUID } from "node:crypto";
+
 import type { Device, DeviceRepository } from "./device.repository.js";
 import { InMemoryMqttDeliveryRepository, type MqttDeliveryRepository } from "./mqtt-delivery.repository.js";
 
@@ -21,6 +23,7 @@ export interface MqttCommandRelayOptions {
   deviceToken?: string | undefined;
   publishCommand: (deviceNo: string, command: unknown) => Promise<boolean> | boolean;
   intervalMs?: number;
+  publishLeaseMs?: number;
   fetchImpl?: typeof fetch;
   onError?: (deviceNo: string, error: Error) => void;
 }
@@ -43,6 +46,9 @@ export function createMqttCommandRelay(options: MqttCommandRelayOptions): MqttCo
   const topicPrefix = options.topicPrefix?.trim() || process.env.MQTT_TOPIC_PREFIX?.trim() || "agri";
   const fetchImpl = options.fetchImpl ?? fetch;
   const deliveries = options.deliveries ?? new InMemoryMqttDeliveryRepository();
+  const configuredLeaseMs = options.publishLeaseMs ?? Number(process.env.MQTT_PUBLISH_LEASE_MS ?? 30_000);
+  const publishLeaseMs = Number.isFinite(configuredLeaseMs) && configuredLeaseMs > 0 ? configuredLeaseMs : 30_000;
+  const publishOwner = `relay-${process.pid}-${randomUUID()}`;
   const headers: Record<string, string> = {
     "content-type": "application/json",
     "x-tenant-id": options.tenantId,
@@ -67,6 +73,7 @@ export function createMqttCommandRelay(options: MqttCommandRelayOptions): MqttCo
   };
 
   const deliver = async (device: Device, queued: FieldCommand): Promise<void> => {
+    const id = `out-${queued.id}`;
     await deliveries.enqueueOutbound({
       tenantId: options.tenantId,
       deviceNo: device.deviceNo,
@@ -74,24 +81,32 @@ export function createMqttCommandRelay(options: MqttCommandRelayOptions): MqttCo
       topic: `${topicPrefix}/${options.tenantId}/${device.deviceNo}/command`,
       payload: { ...queued },
     });
-    const claimed = await call<FieldCommand>("POST", "/api/v1/control/device/dispatch", { commandId: queued.id, deviceId: device.id, requireQueued: true });
-    if (claimed.deviceId !== device.id) throw new Error("控制服务返回的指令设备与中继设备不一致");
-    if (claimed.dispatchable === false) {
-      await deliveries.complete(`out-${queued.id}`);
-      return;
+    const claimed = await deliveries.claimPublish(id, publishOwner, Date.now(), publishLeaseMs);
+    if (!claimed) return;
+    try {
+      const dispatched = await call<FieldCommand>("POST", "/api/v1/control/device/dispatch", { commandId: queued.id, deviceId: device.id, requireQueued: true });
+      if (dispatched.deviceId !== device.id) throw new Error("控制服务返回的指令设备与中继设备不一致");
+      if (dispatched.dispatchable === false) {
+        await deliveries.complete(id);
+        return;
+      }
+      const command = { ...dispatched };
+      delete command.dispatchable;
+      await deliveries.enqueueOutbound({
+        tenantId: options.tenantId,
+        deviceNo: device.deviceNo,
+        deviceId: device.id,
+        topic: `${topicPrefix}/${options.tenantId}/${device.deviceNo}/command`,
+        payload: command,
+      });
+      const published = await options.publishCommand(device.deviceNo, command);
+      if (!published) throw new Error("MQTT broker 未确认指令发布");
+      await deliveries.publishConfirmed(id, publishOwner);
+    } catch (error) {
+      const failure = error instanceof Error ? error : new Error(String(error));
+      await deliveries.publishFailed(id, publishOwner, failure.message, Date.now());
+      onError(device.deviceNo, failure);
     }
-    const command = { ...claimed };
-    delete command.dispatchable;
-    await deliveries.enqueueOutbound({
-      tenantId: options.tenantId,
-      deviceNo: device.deviceNo,
-      deviceId: device.id,
-      topic: `${topicPrefix}/${options.tenantId}/${device.deviceNo}/command`,
-      payload: command,
-    });
-    const published = await options.publishCommand(device.deviceNo, command);
-    if (!published) throw new Error("MQTT broker 未确认指令发布");
-    await deliveries.complete(`out-${queued.id}`);
   };
 
   const recover = async (): Promise<void> => {
