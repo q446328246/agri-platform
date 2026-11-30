@@ -56,7 +56,7 @@ export const DEVICE_TELEMETRY_PROFILES = Object.freeze({
     metric("leafColor", "SPAD", 38, 1.2, 1, 0, 80, "growth"),
     metric("canopyCoverage", "%", 68, 1.8, 1, 0, 100, "growth"),
     metric("uniformity", "%", 78, 1.6, 1, 0, 100, "growth"),
-    metric("ndvi", "", 0.72, 0.025, 3, 0, 1, "growth"),
+    metric("ndvi", "1", 0.72, 0.025, 3, 0, 1, "growth"),
   ],
   INSECT_LAMP: [
     metric("pestCount", "头/百株", 6, 3, 1, 0, 100, "pest"),
@@ -221,7 +221,9 @@ function valueOf(state, definition, atMs) {
   let value;
   switch (definition.kind) {
     case "waterMeter":
-      value = atMs >= state.startedAt ? state.counts * state.scale : meterM3At(state, atMs);
+      value = atMs >= state.startedAt
+        ? Math.max(meterM3At(state, state.startedAt), state.counts * state.scale)
+        : meterM3At(state, atMs);
       break;
     case "workingArea": {
       const dayIndex = Math.max(0, Math.floor((day.startMs - REFERENCE_DAY_START_MS) / DAY_MS));
