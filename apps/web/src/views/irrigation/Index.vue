@@ -119,6 +119,8 @@ const planInput = ref<(IrrigationPlanInput & { withRecipe: boolean }) | null>(nu
 let planRequest = 0
 const calculating = ref(false)
 const dispatching = ref(false)
+/** 同一方案失败重试复用幂等键；方案或输入变化后重新生成。 */
+let dispatchIdempotencyKey = ''
 
 type PlanInputSnapshot = IrrigationPlanInput & { withRecipe: boolean }
 function capturePlanInput(): PlanInputSnapshot {
@@ -134,6 +136,7 @@ function capturePlanInput(): PlanInputSnapshot {
 function invalidatePlan() {
   plan.value = null
   planInput.value = null
+  dispatchIdempotencyKey = ''
 }
 
 watch(() => capturePlanInput(), invalidatePlan, { deep: true, immediate: true })
@@ -219,6 +222,7 @@ async function calculate() {
   const { withRecipe: _withRecipe, ...requestInput } = input
   plan.value = null
   planInput.value = null
+  dispatchIdempotencyKey = ''
   calculating.value = true
   try {
     const result = await controlApi.buildIrrigationPlan(requestInput)
@@ -256,9 +260,11 @@ async function dispatch() {
     return
   }
   dispatching.value = true
+  dispatchIdempotencyKey ||= crypto.randomUUID()
   try {
     await controlApi.sendCommand({
       deviceId: form.deviceId,
+      idempotencyKey: dispatchIdempotencyKey,
       ...(snapshot.plotCode ? { plotCode: snapshot.plotCode } : {}),
       type: snapshot.withRecipe ? 'FERTILIZATION' : 'IRRIGATION',
       parameters: {

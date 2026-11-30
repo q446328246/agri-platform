@@ -55,9 +55,10 @@ function command(seed: CommandSeed = {}) {
 
 function mountCommands(options: { hasPermission?: boolean; items?: unknown[]; confirm?: () => Promise<unknown>; query?: Record<string, unknown> } = {}) {
   vi.stubGlobal("HTMLElement", class {});
+  const post = vi.fn().mockResolvedValue(undefined);
   const apiUrl = new URL("../src/api/index.ts", import.meta.url);
   const { controlApi } = evaluateTs(readFileSync(apiUrl, "utf8"), apiUrl.pathname, {
-    "@/utils/request": { get: vi.fn(), post: vi.fn(), put: vi.fn(), del: vi.fn() },
+    "@/utils/request": { get: vi.fn(), post, put: vi.fn(), del: vi.fn() },
     "@/types": types,
   });
   const getCommands = vi.spyOn(controlApi, "getCommands").mockResolvedValue({
@@ -79,7 +80,7 @@ function mountCommands(options: { hasPermission?: boolean; items?: unknown[]; co
     "@/utils": utils,
   });
   cleanups.push(view.unmount);
-  return { ...view, getCommands, dispatchCommand, reportReceipt, confirm, message };
+  return { ...view, controlApi, getCommands, dispatchCommand, reportReceipt, confirm, message, post };
 }
 
 describe("控制指令台账页", () => {
@@ -226,6 +227,40 @@ describe("控制指令台账页", () => {
     await state.submitReceipt();
     expect(reportReceipt).toHaveBeenCalledWith({ commandId: "CMD-F", status: "FAILED", message: "阀门未动作" });
   });
+
+  it("暂停指令报 ACKED 恢复时显式提交当前 ISO 时间", async () => {
+    const { state, reportReceipt } = mountCommands({ items: [command({ id: "CMD-P", status: "PAUSED" })] });
+    await flushView();
+    state.openReceipt(state.commands[0]);
+    expect(state.receiptForm.status).toBe("ACKED");
+    const before = Date.now()
+    await state.submitReceipt()
+    const payload = reportReceipt.mock.calls[0]![0] as { at?: string }
+    expect(typeof payload.at).toBe("string")
+    expect(Date.parse(payload.at!)).toBeGreaterThanOrEqual(before)
+    expect(Date.parse(payload.at!)).toBeLessThanOrEqual(Date.now())
+  });
+
+  it("RESUME 指令结单同样显式提交当前 ISO 时间", async () => {
+    const { state, reportReceipt } = mountCommands({ items: [command({ id: "CMD-R", type: "RESUME", status: "ACKED" })] });
+    await flushView();
+    state.openReceipt(state.commands[0]);
+    state.receiptForm.status = "DONE"
+    await state.submitReceipt()
+    expect(reportReceipt).toHaveBeenCalledWith({ commandId: "CMD-R", status: "DONE", at: expect.any(String) })
+  });
+
+  it("创建接口补幂等键并保留调用方显式键", async () => {
+    const { controlApi, post } = mountCommands()
+    await controlApi.sendCommand({ deviceId: "DEV-1", type: "ESTOP" })
+    const generated = post.mock.calls[0]![1] as { idempotencyKey?: string }
+    expect(generated.idempotencyKey).toEqual(expect.any(String))
+    expect(generated.idempotencyKey).not.toBe("")
+
+    await controlApi.sendCommand({ deviceId: "DEV-1", type: "ESTOP", idempotencyKey: "manual-create-1" })
+    expect(post.mock.calls[1]![1]).toMatchObject({ idempotencyKey: "manual-create-1" })
+    expect(post.mock.calls[1]![2]).toEqual({ headers: { "X-Confirm-Action": "CONFIRM" } })
+  })
 
   it("无 device:control 权限时不给出可操作的结单入口", async () => {
     const granted = mountCommands();

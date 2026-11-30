@@ -129,6 +129,24 @@ describe("灌溉方案快照", () => {
     expect(sendCommand).not.toHaveBeenCalled();
   });
 
+  it("同一方案失败重试复用幂等键，重新生成方案后换键", async () => {
+    const { state, sendCommand } = mountIrrigation()
+    await flushView()
+    state.form.deviceId = "pump-1"
+    await state.calculate()
+    sendCommand.mockRejectedValueOnce(new Error("响应丢失"))
+    await state.dispatch()
+    await state.dispatch()
+    const firstKey = sendCommand.mock.calls[0]![0].idempotencyKey
+    expect(firstKey).toEqual(expect.any(String))
+    expect(sendCommand.mock.calls[1]![0].idempotencyKey).toBe(firstKey)
+
+    await state.calculate()
+    await state.dispatch()
+    expect(sendCommand.mock.calls[2]![0].idempotencyKey).toEqual(expect.any(String))
+    expect(sendCommand.mock.calls[2]![0].idempotencyKey).not.toBe(firstKey)
+  })
+
   it("指令类型取生成时配比快照，切换施肥开关后旧灌溉方案立即失效", async () => {
     const { state, sendCommand } = mountIrrigation();
     await flushView();

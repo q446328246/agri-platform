@@ -63,6 +63,7 @@ function mountDeviceList() {
   const updateDevice = vi.spyOn(iotApi, "updateDevice").mockImplementation(async (_id: string, data: any) => ({ ...LEDGER, ...data }) as any);
   vi.spyOn(iotApi, "getDevices").mockResolvedValue({ items: [{ ...LEDGER }], total: 1 } as any);
   vi.spyOn(plotApi, "getBounds").mockResolvedValue([] as any);
+  const sendCommand = vi.spyOn(controlApi, "sendCommand").mockResolvedValue({ id: "cmd-1" } as any);
   const view = mountView(new URL("../src/views/device/List.vue", import.meta.url), {
     "vue-router": { useRoute: () => ({ query: {}, params: {} }), useRouter: () => ({ push }) },
     "element-plus": { ElMessage: { success: vi.fn(), warning: vi.fn(), error: vi.fn(), info: vi.fn() }, ElMessageBox: { confirm: vi.fn().mockResolvedValue(true) } },
@@ -73,7 +74,7 @@ function mountDeviceList() {
     "@/types": types,
   });
   cleanups.push(view.unmount);
-  return { ...view, getFieldAccess, updateDevice, push };
+  return { ...view, getFieldAccess, updateDevice, sendCommand, push };
 }
 
 /**
@@ -82,15 +83,41 @@ function mountDeviceList() {
  * 建档侧的必填与匹配由服务端校验兜底，不在这里假装有表单校验。
  */
 function passValidation(state: any) {
-  state.configFormRef = { validate: async () => true, clearValidate: () => {} };
+  state.configFormRef = { validate: async () => true, clearValidate: () => {} }
+  state.commandFormRef = { validate: async () => true, clearValidate: () => {} }
 }
 
-describe("设备台账入口", () => {
+describe("设备台账入口与控制指令幂等", () => {
   it("台账详情入口进入独立设备详情页", async () => {
     const { state, push } = mountDeviceList()
     await flushView()
     state.showDetail({ ...LEDGER })
     expect(push).toHaveBeenCalledWith({ name: "DeviceDetail", params: { id: "d1" } })
+  })
+
+  it("同一弹窗失败重试复用键，重新打开下发弹窗才生成新键", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {})
+    const { state, sendCommand } = mountDeviceList()
+    await flushView()
+    passValidation(state)
+    await state.openCommand({ ...LEDGER })
+    passValidation(state)
+    state.commandForm.type = "ESTOP"
+    state.commandForm.reason = "现场确认停机"
+    sendCommand.mockRejectedValueOnce(new Error("响应丢失"))
+    await state.submitCommand()
+    await state.submitCommand()
+    const firstKey = sendCommand.mock.calls[0]![0].idempotencyKey
+    expect(firstKey).toEqual(expect.any(String))
+    expect(sendCommand.mock.calls[1]![0].idempotencyKey).toBe(firstKey)
+
+    passValidation(state)
+    await state.openCommand({ ...LEDGER })
+    passValidation(state)
+    state.commandForm.type = "ESTOP"
+    state.commandForm.reason = "现场确认停机"
+    await state.submitCommand()
+    expect(sendCommand.mock.calls[2]![0].idempotencyKey).not.toBe(firstKey)
   })
 })
 

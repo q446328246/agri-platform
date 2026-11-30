@@ -1052,9 +1052,10 @@ export const controlApi = {
     return get<PageResult<any>>('/control/commands', cleanParams(params))
   },
   /** 人工下发控制指令：需二次确认头，reason 写明处置依据供指令列表与生产档案复盘；
-   *  scheduledAt 可选定时执行（未来 ISO），PAUSE/RESUME 需在 parameters.targetCommandId 指向目标指令 */
-  sendCommand(data: { deviceId: string; plotCode?: string; type: string; parameters?: Record<string, unknown>; reason?: string; scheduledAt?: string }): Promise<any> {
-    return post<any>('/control/commands', data, { headers: { 'X-Confirm-Action': 'CONFIRM' } })
+   *  scheduledAt 可选定时执行（未来 ISO），PAUSE/RESUME 需在 parameters.targetCommandId 指向目标指令。
+   *  幂等键在单次请求内只生成一次；调用方重试同一创建操作时应显式复用原键。 */
+  sendCommand(data: { deviceId: string; plotCode?: string; type: string; parameters?: Record<string, unknown>; reason?: string; scheduledAt?: string; idempotencyKey?: string }): Promise<any> {
+    return post<any>('/control/commands', { ...data, idempotencyKey: data.idempotencyKey ?? crypto.randomUUID() }, { headers: { 'X-Confirm-Action': 'CONFIRM' } })
   },
   /** 标记指令已下发到设备（QUEUED→SENT）；设备网关接入前由人工确认这一步真实发生 */
   dispatchCommand(commandId: string): Promise<any> {
@@ -1065,7 +1066,7 @@ export const controlApi = {
     return post<any>(`/control/commands/${encodeURIComponent(commandId)}/cancel`, reason ? { reason } : {})
   },
   /** 登记设备回执：ACKED 已接收、PAUSED 已暂停、DONE 执行到位、FAILED 失败（急停/断电的 DONE 必须带到位确认） */
-  reportReceipt(data: { commandId: string; status: 'ACKED' | 'PAUSED' | 'DONE' | 'FAILED'; message?: string; result?: Record<string, unknown> }): Promise<any> {
+  reportReceipt(data: { commandId: string; status: 'ACKED' | 'PAUSED' | 'DONE' | 'FAILED'; message?: string; result?: Record<string, unknown>; at?: string }): Promise<any> {
     return post<any>('/control/device/receipt', data)
   },
   /** 变量灌溉方案预演：只算不执行，返回分区时序与累计供水曲线 */

@@ -74,6 +74,7 @@
         />
       </div>
     </div>
+
     <el-dialog v-model="createVisible" title="添加设备" width="560px">
       <el-form ref="createFormRef" :model="createForm" :rules="createRules" label-width="90px">
         <el-form-item label="设备名称" prop="name">
@@ -856,6 +857,8 @@ const commandTypeOptions = ['IRRIGATION', 'FERTILIZATION', 'SEEDING', 'WEEDING',
 const commandVisible = ref(false)
 const sending = ref(false)
 const planning = ref(false)
+/** 同一份下发草稿失败重试复用幂等键，重新打开弹窗才视为新创建操作。 */
+let commandIdempotencyKey = ''
 const commandFormRef = ref<FormInstance | null>(null)
 const plan = ref<IrrigationPlan | null>(null)
 
@@ -922,6 +925,7 @@ const isWaterFertilizer = computed(() => commandForm.type === 'IRRIGATION' || co
 const isOperationCommand = computed(() => ['SEEDING', 'TILLAGE', 'WEEDING'].includes(commandForm.type))
 
 async function openCommand(row: any) {
+  commandIdempotencyKey = crypto.randomUUID()
   Object.assign(commandForm, {
     deviceId: row.id,
     deviceName: row.name,
@@ -1046,6 +1050,7 @@ async function submitCommand() {
       ...(commandForm.plotCode ? { plotCode: commandForm.plotCode } : {}),
       type: commandForm.type,
       reason: commandForm.reason.trim(),
+      idempotencyKey: commandIdempotencyKey,
       parameters: buildParameters(),
       ...(scheduledAt ? { scheduledAt } : {})
     })

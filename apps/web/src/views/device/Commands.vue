@@ -415,9 +415,13 @@ async function submitReceipt() {
   if (!receiptTarget.value || !receiptValid.value) return
   receiptSaving.value = true
   try {
+    // 暂停行报 ACKED 与 RESUME 结单都属于恢复语义，后端要求显式时刻以拒绝跨周期陈旧回执。
+    const resuming = (receiptTarget.value.status === 'PAUSED' && receiptForm.status === 'ACKED')
+      || (receiptTarget.value.type === 'RESUME' && receiptForm.status === 'DONE')
     await controlApi.reportReceipt({
       commandId: receiptTarget.value.id,
       status: receiptForm.status,
+      ...(resuming ? { at: new Date().toISOString() } : {}),
       ...(receiptForm.message.trim() ? { message: receiptForm.message.trim() } : {}),
       ...(needConfirm.value ? { result: { confirmed: true } } : {})
     })
