@@ -6,7 +6,7 @@ import type { TractorJob, TractorJobRepository, TractorJobStatus } from "./job.r
 import type { TractorSafetyEventRepository } from "./safety-event.repository.js";
 import type { TrajectoryRepository } from "./trajectory.repository.js";
 import type { ControlDispatchInput, JobActionLock } from "./executor.js";
-import { pendingResumeOf, recordSafetyEvent, TractorCommandError } from "./executor.js";
+import { parametersWithoutPendingSafety, pendingResumeOf, pendingSafetyOf, recordSafetyEvent, TractorCommandError } from "./executor.js";
 import { distanceToPolylineM } from "./trajectory.js";
 
 /** 最新 RTK 定位采样：经纬度、水平精度、定位状态与上报时刻 */
@@ -31,6 +31,8 @@ export interface TractorMonitorDeps {
   dispatch: (input: ControlDispatchInput) => Promise<{ commandId: string } | null>;
   /** 对账未确认恢复；装配执行器后由其重新读取状态并在作业锁内处置 */
   reconcileSafetyUnknown?: (job: TractorJob) => Promise<unknown>;
+  /** 对账未确认的人工 PAUSE/ESTOP；持久化意图提供稳定幂等键 */
+  reconcileManualSafety?: (job: TractorJob) => Promise<unknown>;
   /** 等待处置指令设备侧 DONE 确认；PAUSED 等其他状态均不算处置完成 */
   waitCommand: (tenantId: string, deviceId: string, commandId: string, timeoutMs: number) => Promise<"DONE" | "FAILED" | "PAUSED" | "TIMEOUT" | "UNAVAILABLE">;
   safetyCommandTimeoutMs?: number;
@@ -85,6 +87,7 @@ export function createTractorMonitor(deps: TractorMonitorDeps): TractorMonitor {
     expectedStatus: TractorJobStatus,
     patch: { status: "PAUSED" | "ESTOPPED" | "SAFETY_UNKNOWN"; reason: string; finishedAt?: string },
     stillCurrent?: (job: TractorJob) => boolean,
+    options?: { idempotencyKey?: string; clearPendingSafety?: boolean; targetCommandId?: string | null },
   ): Promise<string> => {
     const confirm = async (): Promise<string> => {
       const current = await deps.jobs.findJob(deps.tenantId, job.id);
@@ -95,8 +98,11 @@ export function createTractorMonitor(deps: TractorMonitorDeps): TractorMonitor {
       const expectedRunRevision = current.runRevision;
       let targetCommandId: string | null = null;
       if (type === "PAUSE") {
-        const stages = await deps.jobs.listStages(deps.tenantId, job.id);
-        targetCommandId = stages.find((stage) => stage.status === "SENT" && stage.commandId)?.commandId ?? null;
+        targetCommandId = options?.targetCommandId ?? null;
+        if (options?.targetCommandId === undefined) {
+          const stages = await deps.jobs.listStages(deps.tenantId, job.id);
+          targetCommandId = stages.find((stage) => stage.status === "SENT" && stage.commandId)?.commandId ?? null;
+        }
         if (!targetCommandId) throw new TractorCommandError("当前没有可暂停的在途分步指令");
       }
       const attemptKey = `${job.id}:${type}:${targetCommandId ?? "device"}`;
@@ -108,7 +114,7 @@ export function createTractorMonitor(deps: TractorMonitorDeps): TractorMonitor {
         type,
         parameters: targetCommandId === null ? {} : { targetCommandId },
         operator: job.operator,
-        idempotencyKey: `tractor:${job.id}:monitor:${type}:${targetCommandId ?? "device"}:${safetyRunId}:${attempt.attempt}`,
+        idempotencyKey: options?.idempotencyKey ?? `tractor:${job.id}:monitor:${type}:${targetCommandId ?? "device"}:${safetyRunId}:${attempt.attempt}`,
       }).catch(() => {
         safetyAttempts.set(attemptKey, { attempt: attempt.attempt, rejected: false });
         throw new TractorCommandError(`${type} 指令下发结果未知，保留同一幂等键等待重试`, 503);
@@ -127,7 +133,10 @@ export function createTractorMonitor(deps: TractorMonitorDeps): TractorMonitor {
         const detail = result === "TIMEOUT" ? "确认超时" : result === "UNAVAILABLE" ? "确认服务不可用" : "执行失败";
         throw new TractorCommandError(`${type} 指令${detail}，作业状态未变更`);
       }
-      const updated = await deps.jobs.updateJob(deps.tenantId, job.id, patch, { expectedStatus, expectedRunRevision });
+      const finalPatch = options?.clearPendingSafety
+        ? { ...patch, parameters: parametersWithoutPendingSafety(current) }
+        : patch;
+      const updated = await deps.jobs.updateJob(deps.tenantId, job.id, finalPatch, { expectedStatus, expectedRunRevision });
       if (!updated) throw new TractorCommandError("等待控制确认期间作业状态已变化，本次监测不再改写");
       return dispatched.commandId;
     };
@@ -154,7 +163,7 @@ export function createTractorMonitor(deps: TractorMonitorDeps): TractorMonitor {
       const pausedSize = 200;
       for (let offset = 0; ; offset += pausedSize) {
         const records = await deps.jobs.listJobs({ tenantId: deps.tenantId, status: "PAUSED", limit: pausedSize, offset });
-        resuming.push(...records.filter((job) => pendingResumeOf(job) !== null));
+        resuming.push(...records.filter((job) => pendingResumeOf(job) !== null || pendingSafetyOf(job) !== null));
         if (records.length < pausedSize) break;
       }
       // 去重：同一作业可能同时在越界与偏离观察集，避免同一 tick 内重复处置。
@@ -186,6 +195,40 @@ export function createTractorMonitor(deps: TractorMonitorDeps): TractorMonitor {
               kind: "ESTOP", level: "CRITICAL",
               message: "发现未确认的 RESUME 持久化意图，已再次急停，作业保持 SAFETY_UNKNOWN 等待人工核实",
             });
+            continue;
+          }
+          const pendingSafety = pendingSafetyOf(job);
+          if (pendingSafety) {
+            if (deps.reconcileManualSafety) {
+              await deps.reconcileManualSafety(job);
+            } else {
+              const targetCommandId = pendingSafety.type === "PAUSE" ? pendingSafety.targetCommandId : null;
+              if (pendingSafety.type === "PAUSE" && !targetCommandId) {
+                await confirmAndUpdate(job, "ESTOP", job.status, {
+                  status: job.status === "SAFETY_UNKNOWN" ? "SAFETY_UNKNOWN" : "ESTOPPED",
+                  reason: "人工暂停意图缺少目标指令，升级急停",
+                  ...(job.status === "SAFETY_UNKNOWN" ? {} : { finishedAt: now().toISOString() }),
+                });
+              } else {
+                const stoppedStatus = pendingSafety.type === "PAUSE"
+                  ? "PAUSED"
+                  : job.status === "SAFETY_UNKNOWN" ? "SAFETY_UNKNOWN" : "ESTOPPED";
+                await confirmAndUpdate(job, pendingSafety.type, stoppedStatus, {
+                  status: stoppedStatus,
+                  reason: pendingSafety.type === "ESTOP" ? "人工急停已由持久化意图对账确认" : "人工暂停已由持久化意图对账确认",
+                  ...(stoppedStatus === "ESTOPPED" ? { finishedAt: now().toISOString() } : {}),
+                }, (current) => pendingSafetyOf(current)?.idempotencyKey === pendingSafety.idempotencyKey, {
+                  idempotencyKey: pendingSafety.idempotencyKey,
+                  clearPendingSafety: true,
+                  targetCommandId,
+                });
+              }
+              await recordSafetyEvent(deps, {
+                tenantId: job.tenantId, jobId: job.id, plotCode: job.plotCode, deviceId: job.deviceId,
+                kind: "ESTOP", level: "CRITICAL",
+                message: "未确认的人工安全指令已按持久化幂等键重新对账",
+              });
+            }
             continue;
           }
           if (job.status === "SAFETY_UNKNOWN") {

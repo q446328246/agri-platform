@@ -883,6 +883,99 @@ describe("作业执行器（B2）", () => {
     expect((await jobs.findJob("tenant-demo", job.id))?.status).toBe("RUNNING");
   });
 
+  it("人工暂停下发结果未知时保留持久意图，重试复用同一幂等键", async () => {
+    const { jobs, executor, dispatch } = setup({
+      commandByIdempotencyKey: async () => null,
+    });
+    const job = await jobs.createJob(undefined, {
+      tenantId: "tenant-demo", plotCode: "P-1", deviceId: "tractor-001", operationType: "SEEDING",
+      parameters: { areaMu: 1, durationMin: 1 }, operator: "u", reason: "",
+    });
+    await jobs.updateJob("tenant-demo", job.id, { status: "RUNNING" });
+    const stage = await jobs.addStage(undefined, {
+      tenantId: "tenant-demo", jobId: job.id, stage: "OPERATION", commandType: "SEEDING", parameters: {}, timeoutMs: 1000,
+    });
+    await jobs.updateStage("tenant-demo", stage.id, { status: "SENT", commandId: "cmd-active" }, { expectedStatus: "PENDING" });
+    let firstKey = "";
+    dispatch.mockImplementationOnce(async (input) => {
+      firstKey = input.idempotencyKey!;
+      throw new Error("response lost");
+    });
+
+    await expect(executor.stop("tenant-demo", job.id, false)).rejects.toThrow("结果未知");
+    const pending = await jobs.findJob("tenant-demo", job.id);
+    expect(pending?.status).toBe("RUNNING");
+    expect(pending?.parameters.pendingSafety).toMatchObject({ idempotencyKey: firstKey, type: "PAUSE", targetCommandId: "cmd-active" });
+
+    await executor.stop("tenant-demo", job.id, false);
+
+    expect(dispatch.mock.calls[1]?.[0].idempotencyKey).toBe(firstKey);
+    expect(await jobs.findJob("tenant-demo", job.id)).toMatchObject({ status: "PAUSED", parameters: { areaMu: 1, durationMin: 1 } });
+  });
+
+  it("人工暂停明确失败后轮换幂等键，避免永久复用终态失败指令", async () => {
+    const { jobs, executor, dispatch, waitCommand } = setup();
+    const job = await jobs.createJob(undefined, {
+      tenantId: "tenant-demo", plotCode: "P-1", deviceId: "tractor-001", operationType: "SEEDING",
+      parameters: { areaMu: 1, durationMin: 1 }, operator: "u", reason: "",
+    });
+    await jobs.updateJob("tenant-demo", job.id, { status: "RUNNING" });
+    const stage = await jobs.addStage(undefined, {
+      tenantId: "tenant-demo", jobId: job.id, stage: "OPERATION", commandType: "SEEDING", parameters: {}, timeoutMs: 1000,
+    });
+    await jobs.updateStage("tenant-demo", stage.id, { status: "SENT", commandId: "cmd-active" }, { expectedStatus: "PENDING" });
+    waitCommand.mockResolvedValueOnce("FAILED");
+
+    await expect(executor.stop("tenant-demo", job.id, false)).rejects.toThrow("执行失败");
+    const firstKey = dispatch.mock.calls[0]?.[0].idempotencyKey;
+    expect((await jobs.findJob("tenant-demo", job.id))?.parameters.pendingSafety).toBeDefined();
+
+    await executor.stop("tenant-demo", job.id, false);
+
+    expect(dispatch.mock.calls[1]?.[0].idempotencyKey).not.toBe(firstKey);
+    expect((await jobs.findJob("tenant-demo", job.id))?.status).toBe("PAUSED");
+  });
+
+  it("未确认人工安全意图阻断分步推进与恢复", async () => {
+    const { jobs, executor, dispatched } = setup();
+    const job = await jobs.createJob(undefined, {
+      tenantId: "tenant-demo", plotCode: "P-1", deviceId: "tractor-001", operationType: "SEEDING",
+      parameters: { areaMu: 1, durationMin: 1, pendingSafety: { idempotencyKey: "tractor:job:manual-safety:PAUSE:key", type: "PAUSE", targetCommandId: "cmd-active", requestedAt: new Date().toISOString() } },
+      operator: "u", reason: "",
+    });
+    await jobs.updateJob("tenant-demo", job.id, { status: "RUNNING" });
+    await jobs.addStage(undefined, {
+      tenantId: "tenant-demo", jobId: job.id, stage: "OPERATION", commandType: "SEEDING", parameters: {}, timeoutMs: 1000,
+    });
+
+    await executor.run(job);
+    expect(dispatched).toHaveLength(0);
+    expect((await jobs.findJob("tenant-demo", job.id))?.status).toBe("RUNNING");
+
+    await jobs.updateJob("tenant-demo", job.id, { status: "PAUSED" });
+    await expect(executor.resume("tenant-demo", job.id)).rejects.toThrow("人工安全指令尚未确认");
+    expect(dispatched).toHaveLength(0);
+  });
+
+  it("重启恢复优先对账未确认人工暂停，不自动恢复作业", async () => {
+    const { jobs, executor, dispatched, dispatch } = setup();
+    const job = await jobs.createJob(undefined, {
+      tenantId: "tenant-demo", plotCode: "P-1", deviceId: "tractor-001", operationType: "SEEDING",
+      parameters: { areaMu: 1, durationMin: 1, pendingSafety: { idempotencyKey: "tractor:job:manual-safety:PAUSE:key", type: "PAUSE", targetCommandId: "cmd-active", requestedAt: new Date().toISOString() } },
+      operator: "u", reason: "",
+    });
+    await jobs.updateJob("tenant-demo", job.id, { status: "RUNNING" });
+    await jobs.addStage(undefined, {
+      tenantId: "tenant-demo", jobId: job.id, stage: "OPERATION", commandType: "SEEDING", parameters: {}, timeoutMs: 1000,
+    });
+
+    await recoverUnfinishedJobs({ tenantId: "tenant-demo", jobs, executor });
+
+    expect(dispatched.map((input) => input.type)).toEqual(["PAUSE"]);
+    expect(dispatch.mock.calls[0]?.[0].idempotencyKey).toBe("tractor:job:manual-safety:PAUSE:key");
+    expect((await jobs.findJob("tenant-demo", job.id))?.status).toBe("PAUSED");
+  });
+
   it("恢复只允许 PAUSED，发 RESUME 并复用原分步指令续跑", async () => {
     const { jobs, executor, dispatched, waitCommand } = setup();
     const job = await jobs.createJob(undefined, {
@@ -1751,6 +1844,26 @@ describe("作业期安全监测（B2）", () => {
     expect(stopped).toMatchObject({ status: "SAFETY_UNKNOWN" });
     expect(stopped?.reason).toContain("仍需人工核实");
     expect(stopped?.finishedAt).toBeUndefined();
+  });
+
+  it("监测对账未确认人工暂停，超时复用持久键，确认后清除意图", async () => {
+    const { jobs, dispatched, waitCommand, monitor } = setup(null);
+    const job = await jobs.createJob(undefined, {
+      tenantId: "tenant-demo", plotCode: "P-1", deviceId: "tractor-001", operationType: "SEEDING",
+      parameters: { areaMu: 1, durationMin: 1, pendingSafety: { idempotencyKey: "tractor:job:manual-safety:PAUSE:key", type: "PAUSE", targetCommandId: "cmd-active", requestedAt: new Date().toISOString() } },
+      operator: "u", reason: "",
+    });
+    await jobs.updateJob("tenant-demo", job.id, { status: "PAUSED" });
+    waitCommand.mockResolvedValueOnce("TIMEOUT");
+
+    await monitor.tick();
+    expect((await jobs.findJob("tenant-demo", job.id))?.parameters.pendingSafety).toBeDefined();
+    await monitor.tick();
+
+    expect(dispatched.map((input) => input.type)).toEqual(["PAUSE", "PAUSE"]);
+    expect(dispatched[0]?.idempotencyKey).toBe("tractor:job:manual-safety:PAUSE:key");
+    expect(dispatched[1]?.idempotencyKey).toBe(dispatched[0]?.idempotencyKey);
+    expect((await jobs.findJob("tenant-demo", job.id))?.parameters.pendingSafety).toBeUndefined();
   });
 
   it("监测发现未确认恢复意图时急停并保持 SAFETY_UNKNOWN", async () => {

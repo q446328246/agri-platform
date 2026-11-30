@@ -141,10 +141,44 @@ export function pendingResumeOf(job: TractorJob): PendingResume | null {
     : null;
 }
 
+interface PendingSafety {
+  idempotencyKey: string;
+  type: "PAUSE" | "ESTOP";
+  targetCommandId: string | null;
+  requestedAt: string;
+}
+
+export function pendingSafetyOf(job: TractorJob): PendingSafety | null {
+  const value = job.parameters.pendingSafety;
+  if (!value || typeof value !== "object") return null;
+  const pending = value as Record<string, unknown>;
+  return typeof pending.idempotencyKey === "string" && pending.idempotencyKey !== ""
+    && (pending.type === "PAUSE" || pending.type === "ESTOP")
+    && (typeof pending.targetCommandId === "string" || pending.targetCommandId === null)
+    && typeof pending.requestedAt === "string"
+    ? {
+        idempotencyKey: pending.idempotencyKey,
+        type: pending.type,
+        targetCommandId: pending.targetCommandId,
+        requestedAt: pending.requestedAt,
+      }
+    : null;
+}
+
 function parametersWithoutPendingResume(job: TractorJob): Record<string, unknown> {
   const parameters = { ...job.parameters };
   delete parameters.pendingResume;
   return parameters;
+}
+
+export function parametersWithoutPendingSafety(job: TractorJob): Record<string, unknown> {
+  const parameters = { ...job.parameters };
+  delete parameters.pendingSafety;
+  return parameters;
+}
+
+function manualSafetyKey(jobId: string, type: "PAUSE" | "ESTOP"): string {
+  return `tractor:${jobId}:manual-safety:${type}:${randomUUID()}`;
 }
 
 async function clearPendingResume(deps: JobExecutorDeps, job: TractorJob): Promise<TractorJob> {
@@ -175,23 +209,41 @@ async function confirmSafetyCommand(
   type: "PAUSE" | "RESUME" | "ESTOP",
   targetCommandId: string | null,
   idempotencyKey = `tractor:${job.id}:safety:${type}:${randomUUID()}`,
+  onFailed?: () => Promise<void>,
+  recoverDispatch = false,
 ): Promise<string> {
-  const dispatched = await deps.dispatch({
-    tenantId: job.tenantId,
-    deviceId: job.deviceId,
-    plotCode: job.plotCode,
-    type,
-    parameters: targetCommandId === null ? {} : { targetCommandId },
-    operator: job.operator,
-    idempotencyKey,
-  }).catch(() => {
-    throw new TractorCommandError(`${type} 指令下发结果未知，作业状态未变更`, 503);
-  });
-  if (!dispatched) throw new TractorCommandError(`${type} 指令下发被控制侧拒绝，作业状态未变更`);
+  let dispatched: { commandId: string } | null;
+  try {
+    dispatched = await deps.dispatch({
+      tenantId: job.tenantId,
+      deviceId: job.deviceId,
+      plotCode: job.plotCode,
+      type,
+      parameters: targetCommandId === null ? {} : { targetCommandId },
+      operator: job.operator,
+      idempotencyKey,
+    });
+  } catch {
+    if (!recoverDispatch) throw new TractorCommandError(`${type} 指令下发结果未知，作业状态未变更`, 503);
+    const recovered = deps.commandByIdempotencyKey
+      ? await deps.commandByIdempotencyKey(job.tenantId, idempotencyKey).catch(() => null)
+      : null;
+    if (!recovered) throw new TractorCommandError(`${type} 指令下发结果未知，作业状态未变更`, 503);
+    dispatched = { commandId: recovered.id };
+  }
+  if (!dispatched) {
+    if (!recoverDispatch) throw new TractorCommandError(`${type} 指令下发被控制侧拒绝，作业状态未变更`);
+    const recovered = deps.commandByIdempotencyKey
+      ? await deps.commandByIdempotencyKey(job.tenantId, idempotencyKey).catch(() => null)
+      : null;
+    if (!recovered) throw new TractorCommandError(`${type} 指令下发被控制侧拒绝，作业状态未变更`);
+    dispatched = { commandId: recovered.id };
+  }
   const result = await deps.waitCommand(job.tenantId, job.deviceId, dispatched.commandId, deps.safetyCommandTimeoutMs ?? 30_000)
     .catch(() => {
       throw new TractorCommandError(`${type} 指令确认结果未知，作业状态未变更`, 503, dispatched.commandId);
     });
+  if (result === "FAILED") await onFailed?.();
   if (result !== "DONE") {
     const detail = result === "TIMEOUT" ? "确认超时" : result === "UNAVAILABLE" ? "确认服务不可用" : "执行失败";
     throw new TractorCommandError(`${type} 指令${detail}，作业状态未变更`, 409, dispatched.commandId);
@@ -240,7 +292,7 @@ export async function recoverUnfinishedJobs(
     const size = 200;
     for (let offset = 0; ; offset += size) {
       const records = await deps.jobs.listJobs({ tenantId: deps.tenantId, status, limit: size, offset });
-      recoverable.push(...records.filter((job) => status !== "PAUSED" || pendingResumeOf(job) !== null));
+      recoverable.push(...records.filter((job) => status !== "PAUSED" || pendingResumeOf(job) !== null || pendingSafetyOf(job) !== null));
       if (records.length < size) break;
     }
   }
@@ -257,7 +309,10 @@ export async function recoverUnfinishedJobs(
       const queue = queues[nextQueue++]!;
       for (const job of queue) {
         try {
-          if (job.status === "PAUSED" || job.status === "SAFETY_UNKNOWN") await deps.executor.resume(job.tenantId, job.id);
+          const pendingSafety = pendingSafetyOf(job);
+          if (pendingSafety) {
+            await deps.executor.stop(job.tenantId, job.id, pendingSafety.type === "ESTOP");
+          } else if (job.status === "PAUSED" || job.status === "SAFETY_UNKNOWN") await deps.executor.resume(job.tenantId, job.id);
           else await deps.executor.run(job, job.status === "RUNNING" ? { started: true } : undefined);
         } catch (error) {
           deps.onError?.(error instanceof Error ? error : new Error(String(error)), job.id);
@@ -279,6 +334,10 @@ export function createJobExecutor(deps: JobExecutorDeps): JobExecutor {
     const claimed = await deps.jobs.claimJob(job.tenantId, job.id, owner, leaseMs, expectedStatus);
     if (!claimed) return;
     job = claimed;
+    if (pendingSafetyOf(job) !== null) {
+      await deps.jobs.releaseJobClaim(job.tenantId, job.id, owner);
+      return;
+    }
     let ownsLease = true;
     const heartbeat = setInterval(() => {
       void deps.jobs.renewJobClaim(job.tenantId, job.id, owner, leaseMs).then((renewed) => {
@@ -334,7 +393,7 @@ export function createJobExecutor(deps: JobExecutorDeps): JobExecutor {
           | { kind: "STOP" }
         > => {
           const current = await deps.jobs.findJob(job.tenantId, job.id);
-          if (!current || current.status !== "RUNNING") {
+          if (!current || current.status !== "RUNNING" || pendingSafetyOf(current) !== null) {
             if (ownsLease) {
               await deps.jobs.updateStage(job.tenantId, stage.id, {
                 detail: `分步 ${stage.stage} 下发前作业状态为 ${current?.status ?? "作业已不存在"}，本步不再下发`,
@@ -490,34 +549,78 @@ export function createJobExecutor(deps: JobExecutorDeps): JobExecutor {
     const job = await deps.jobs.findJob(tenantId, jobId);
     if (!job || (job.status !== "RUNNING" && job.status !== "PAUSED" && !(emergency && job.status === "SAFETY_UNKNOWN"))) return null;
     const commandType = emergency ? "ESTOP" : "PAUSE";
-    const targetCommandId = emergency ? null : await activeCommandId(deps.jobs, job);
+    const pending = pendingSafetyOf(job);
+    if (!emergency && pending?.type === "ESTOP") throw new TractorCommandError("已有未确认的人工急停意图，不能改为暂停");
+    const targetCommandId = pending?.type === commandType
+      ? pending.targetCommandId
+      : emergency ? null : await activeCommandId(deps.jobs, job);
     if (!emergency && !targetCommandId) throw new TractorCommandError("当前没有可暂停的在途分步指令");
-    const commandId = await confirmSafetyCommand(deps, job, commandType, targetCommandId);
-    const updated = await deps.jobs.updateJob(tenantId, jobId, {
-      status: emergency && job.status === "SAFETY_UNKNOWN" ? "SAFETY_UNKNOWN" : emergency ? "ESTOPPED" : "PAUSED",
-      reason: emergency && job.status === "SAFETY_UNKNOWN"
-        ? "人工急停已确认，仍需人工核实未知 RESUME 是否已取消"
-        : emergency ? "人工急停" : "人工暂停",
-    }, { expectedStatus: job.status, expectedRunRevision: job.runRevision });
-    if (!updated) throw new TractorCommandError("等待控制确认期间作业状态已变化，请刷新后重试");
-    if (emergency) {
-      await recordSafetyEvent(deps, {
-        tenantId: job.tenantId,
-        jobId: job.id,
-        plotCode: job.plotCode,
-        deviceId: job.deviceId,
-        kind: "ESTOP",
-        level: "CRITICAL",
-        message: `人工急停已确认（指令 ${commandId}）`,
-      });
+    const idempotencyKey = pending?.type === commandType ? pending.idempotencyKey : manualSafetyKey(job.id, commandType);
+    let intent = job;
+    if (pending?.type !== commandType || pending.idempotencyKey !== idempotencyKey) {
+      const persisted = await deps.jobs.updateJob(tenantId, jobId, {
+        parameters: {
+          ...job.parameters,
+          pendingSafety: { idempotencyKey, type: commandType, targetCommandId, requestedAt: new Date().toISOString() },
+        },
+      }, { expectedStatus: job.status, expectedRevision: job.revision });
+      if (!persisted) throw new TractorCommandError("人工安全意图持久化前作业状态已变化，请刷新后重试");
+      intent = persisted;
     }
-    return updated;
+    try {
+      const commandId = await confirmSafetyCommand(deps, intent, commandType, targetCommandId, idempotencyKey, async () => {
+        const retried = await deps.jobs.updateJob(tenantId, jobId, {
+          parameters: {
+            ...intent.parameters,
+            pendingSafety: {
+              idempotencyKey: manualSafetyKey(job.id, commandType),
+              type: commandType,
+              targetCommandId,
+              requestedAt: new Date().toISOString(),
+            },
+          },
+        }, { expectedStatus: intent.status, expectedRevision: intent.revision });
+        if (!retried) throw new TractorCommandError("安全指令失败后作业状态已变化，请刷新后重试");
+      }, true);
+      const updated = await deps.jobs.updateJob(tenantId, jobId, {
+        status: emergency && job.status === "SAFETY_UNKNOWN" ? "SAFETY_UNKNOWN" : emergency ? "ESTOPPED" : "PAUSED",
+        reason: emergency && job.status === "SAFETY_UNKNOWN"
+          ? "人工急停已确认，仍需人工核实未知 RESUME 是否已取消"
+          : emergency ? "人工急停" : "人工暂停",
+        parameters: parametersWithoutPendingSafety(intent),
+      }, { expectedStatus: intent.status, expectedRevision: intent.revision });
+      if (!updated) throw new TractorCommandError("等待控制确认期间作业状态已变化，请刷新后重试");
+      if (emergency) {
+        await recordSafetyEvent(deps, {
+          tenantId: job.tenantId,
+          jobId: job.id,
+          plotCode: job.plotCode,
+          deviceId: job.deviceId,
+          kind: "ESTOP",
+          level: "CRITICAL",
+          message: `人工急停已确认（指令 ${commandId}）`,
+        });
+      }
+      return updated;
+    } catch (error) {
+      if (error instanceof TractorCommandError && error.commandId === undefined && error.status < 500) {
+        const current = await deps.jobs.findJob(tenantId, jobId);
+        if (current && pendingSafetyOf(current)?.idempotencyKey === idempotencyKey) {
+          await deps.jobs.updateJob(tenantId, jobId, {
+            parameters: parametersWithoutPendingSafety(current),
+          }, { expectedStatus: current.status, expectedRevision: current.revision });
+        }
+      }
+      throw error;
+    }
   });
 
   const resume = async (tenantId: string, jobId: string): Promise<TractorJob> => withJobAction(`${tenantId}:${jobId}`, async () => {
     const job = await deps.jobs.findJob(tenantId, jobId);
     if (!job) throw new TractorCommandError("作业不存在", 404);
     const pendingResume = pendingResumeOf(job);
+    const pendingSafety = pendingSafetyOf(job);
+    if (pendingSafety) throw new TractorCommandError("人工安全指令尚未确认，作业保持停止流程，请等待安全对账", 409);
     if (job.status !== "PAUSED" && job.status !== "SAFETY_UNKNOWN") {
       throw new TractorCommandError("只有 PAUSED 或 SAFETY_UNKNOWN 作业可以恢复");
     }

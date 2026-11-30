@@ -18,7 +18,7 @@ import { InMemoryTrajectoryRepository, SqlTrajectoryRepository } from "./traject
 import type { TrajectoryRepository } from "./trajectory.repository.js";
 import { createTrajectoryPlanner } from "./trajectory.js";
 import type { CoveragePlanView } from "./trajectory.js";
-import { createJobActionLock, createJobExecutor, recoverUnfinishedJobs, recoveryCommand } from "./executor.js";
+import { createJobActionLock, createJobExecutor, pendingSafetyOf, recoverUnfinishedJobs, recoveryCommand } from "./executor.js";
 import type { ControlDispatchInput } from "./executor.js";
 import { createTractorMonitor } from "./monitor.js";
 import type { RtkSample } from "./monitor.js";
@@ -371,6 +371,7 @@ async function bootstrap(): Promise<void> {
     insideGeofence: (plotCode, lng, lat) => insideGeofence(tenantId, plotCode, lng, lat),
     dispatch: control.dispatch,
     reconcileSafetyUnknown: (job) => executor.resume(job.tenantId, job.id),
+    reconcileManualSafety: (job) => executor.stop(job.tenantId, job.id, pendingSafetyOf(job)?.type === "ESTOP"),
     waitCommand,
     safetyCommandTimeoutMs: envNumber("TRACTOR_SAFETY_COMMAND_TIMEOUT_MS", 30_000),
     ...(publish ? { publish } : {}),
