@@ -320,6 +320,16 @@ agri-platform-nodejs-scaffold/
   原样回给台账：施肥处方缺灌水定额与料液密度、多明细处方缺分区面积分摊口径、越限补灌只带含水率与阈值、
   台账面积缺测。有累计寄存器时按计划量提前
   收口并上报**作业期间的增量**（不是表计读数），故障输入置位则先把线圈收回位再报失败，不给现场留一个挂在打开位的阀门。
+- **设备接入的四种通道**：① HTTP 回调（设备主动 push）；② MQTT 直连（`IOT_MQTT_ENABLED=1`，`mqtt-broker.ts`
+  订阅 `agri/{租户}/{设备号}/telemetry|receipt`，另订 `.../presence` 收遗嘱上下线）；③ 现场 Modbus/PLC 由网关主动下发
+  （`FIELD_GATEWAY_ENABLED=1`）；④ **第三方平台 HTTP 定时拉取**（`IOT_PULL_ENABLED=1`，`pull-adapter.ts`
+  按 `IOT_PULL_SOURCES` 配置的 URL/周期/字段映射定时拉厂商数据，归一后走同一条遥测 report 契约）。
+  **在线状态由上报驱动**：真实设备经 MQTT 上报或拉取命中即 `markActive` 点亮 ONLINE，掉线由「遗嘱 + 离线扫描」双兜底
+  （`DEVICE_OFFLINE_SWEEP_INTERVAL_MS` 扫描周期，`DEVICE_OFFLINE_DEFAULT_MS`/`DEVICE_OFFLINE_BATTERY_MS` 分档阈值，
+  电池类默认 180 分钟）。**多报警字**：Modbus 设备在 `binding.alarmWord={point,bits}` 时读离散输入按位异或上报变化位；
+  **校时**：`binding.timePoint` 配置后 `SYNC_TIME` 指令把当前时间写入保持寄存器；**OTA**：
+  `POST /api/v1/devices/:id/firmware` 记录目标固件版本（真机刷写属厂商通道）。视频云台 `PTZ_ONVIF_ENDPOINT`
+  （含 `{cameraId}`）启用 ONVIF SOAP 直连，优先于 `PTZ_WEBHOOK_URL`。
 - **台账按租户隔离**：迁移 `032` 给 `control_commands` 补 `tenant_id`、迁移 `035` 给 `devices` 补 `tenant_id`
   （都取 `DEFAULT 'tenant-demo'`，存量行含 `010`/`014` 种子全部属演示租户，常量默认值不重写表）。仓储的读、写、
   跃迁都以 `tenantId` 为首参，跨租户的 id 一律当作不存在——查不到 404、跃不动返回 `null` 翻成 409，与

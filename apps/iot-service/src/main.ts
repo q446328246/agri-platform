@@ -4,6 +4,7 @@ import { PgClientAdapter, resolveDatabaseUrl } from '@agri/db';
 
 import { createIotHttpServer } from './http.js';
 import { createMqttBroker } from './mqtt-broker.js';
+import { createPullAdapter, parsePullSources } from './pull-adapter.js';
 import { createMqttCommandRelay } from './command-relay.js';
 import { FieldGateway } from './field-gateway.js';
 import { DEFAULT_TENANT, InMemoryDeviceRepository, SqlDeviceRepository, demoDevices, DEFAULT_OFFLINE_THRESHOLDS_MS, BATTERY_POWERED_TYPES } from './device.repository.js';
@@ -140,8 +141,31 @@ async function bootstrap(): Promise<void> {
     console.log(`iot-service 离线扫描已启动，周期 ${sweepIntervalMs} 毫秒`);
   }
 
+  // 第三方平台 HTTP 定时拉取（含厂商云）：IOT_PULL_ENABLED=1 启动，配置来自 IOT_PULL_SOURCES(JSON 数组)。
+  // 拉到数据归一后走与 MQTT 直连同一条遥测 report 契约，并点亮设备在线。
+  const pullEnabled = ['1', 'true'].includes((process.env.IOT_PULL_ENABLED ?? '').toLowerCase());
+  const pullSources = pullEnabled ? parsePullSources(process.env.IOT_PULL_SOURCES) : [];
+  let pullAdapter: ReturnType<typeof createPullAdapter> | undefined;
+  if (pullEnabled && pullSources.length === 0) {
+    console.warn('iot-service 拉取接入已开启但 IOT_PULL_SOURCES 为空或非法，未启动任何拉取源');
+  }
+  if (pullSources.length > 0) {
+    const tenantId = process.env.TENANT_ID?.trim() || DEFAULT_TENANT;
+    pullAdapter = createPullAdapter({
+      sources: pullSources,
+      telemetryUrl: process.env.TELEMETRY_SERVICE_URL ?? 'http://127.0.0.1:3004',
+      tenantId,
+      ...(process.env.DEVICE_CALLBACK_TOKEN ? { deviceToken: process.env.DEVICE_CALLBACK_TOKEN } : {}),
+      resolveDeviceId: async (deviceNo) => (await devices.findByDeviceNo(tenantId, deviceNo))?.id ?? null,
+      onDeviceActivity: async (deviceId) => { await devices.markActive(tenantId, deviceId, new Date().toISOString()); },
+    });
+    pullAdapter.start();
+    console.log(`iot-service 拉取接入已启动：${pullSources.length} 个源`);
+  }
+
   const shutdown = async (): Promise<void> => {
     if (offlineTimer) clearInterval(offlineTimer);
+    await pullAdapter?.stop();
     server.close();
     await gateway?.stop();
     relay?.stop();
