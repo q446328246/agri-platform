@@ -403,10 +403,11 @@ async function submitCreate() {
   if (createForm.scheduledEndAt && (!createForm.scheduledAt || createForm.scheduledEndAt <= createForm.scheduledAt)) { ElMessage.warning('计划结束时间必须晚于开始时间'); return }
   creating.value = true
   try {
+    // 空/空白设备号是「不绑设备」，整键从请求体去掉（服务端按选填非空串校验）
+    const { deviceId, ...rest } = createForm
     const created = await operationApi.createTask({
-      ...createForm,
-      // 空串是「不绑设备」，不能发给后端（服务端按选填非空串校验）
-      ...(createForm.deviceId.trim() ? { deviceId: createForm.deviceId.trim() } : {})
+      ...rest,
+      ...(deviceId.trim() ? { deviceId: deviceId.trim() } : {}),
     })
     createVisible.value = false
     await fetchList()
