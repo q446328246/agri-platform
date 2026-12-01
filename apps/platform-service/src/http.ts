@@ -3,7 +3,9 @@ import { createServer } from "node:http";
 import type { IncomingMessage, Server, ServerResponse } from "node:http";
 import { randomUUID } from "node:crypto";
 import type { ApiResponse } from "@agri/contracts";
-import { PERMISSION_CATALOG } from "@agri/contracts";
+import { EventTopic, PERMISSION_CATALOG } from "@agri/contracts";
+import type { EventTopicValue } from "@agri/contracts";
+import type { DeadLetterStatus, DeadLetterStore } from "@agri/mq";
 import { authorizeRequest } from "@agri/shared";
 
 import { InMemoryAuditRepository, InMemoryRoleRepository, MIN_AUDIT_RETENTION_DAYS, resolveAuditRetentionDays, seedRoles } from "./role.repository.js";
@@ -26,6 +28,8 @@ export interface PlatformHttpOptions {
   audits?: AuditRepository;
   catalog?: DataCatalogRepository;
   monitor?: MonitorRepository;
+  /** 事件持久死信存储，SQL 模式与消费者共享同一张表 */
+  deadLetters?: DeadLetterStore;
   /** 手动触发一轮巡检，由组合根注入巡检引擎的 checkNow */
   monitorCheck?: () => Promise<void>;
 }
@@ -44,7 +48,7 @@ const PLATFORM_POLICY = {
   write: "system:role",
   publicPaths: ["/api/v1/internal/platform/role-permissions", "/api/v1/internal/platform/audit-logs"],
   sessionPaths: ["/api/v1/platform/tenant", "/api/v1/platform/permissions"],
-  pathPermissions: [{ prefix: "/api/v1/platform/audit-logs", permission: "system:audit" }, { prefix: "/api/v1/platform/audit-retention", permission: "system:audit" }, { prefix: "/api/v1/platform/backups", permission: "system:backup" }, { prefix: "/api/v1/platform/data-assets", permission: "system:data" }, { prefix: "/api/v1/platform/data-dictionary", permission: "system:data" }, { prefix: "/api/v1/platform/monitor", permission: "system:monitor" }],
+  pathPermissions: [{ prefix: "/api/v1/platform/audit-logs", permission: "system:audit" }, { prefix: "/api/v1/platform/audit-retention", permission: "system:audit" }, { prefix: "/api/v1/platform/backups", permission: "system:backup" }, { prefix: "/api/v1/platform/data-assets", permission: "system:data" }, { prefix: "/api/v1/platform/data-dictionary", permission: "system:data" }, { prefix: "/api/v1/platform/monitor", permission: "system:monitor" }, { prefix: "/api/v1/platform/event-dead-letters", permission: "system:monitor" }],
 };
 
 /** 内部接口凭证：网关与管理脚本使用，不经公网暴露 */
@@ -83,6 +87,7 @@ export function createPlatformHttpServer(options: PlatformHttpOptions = {}): Ser
   const audits = options.audits ?? new InMemoryAuditRepository();
   const catalog = options.catalog ?? new InMemoryDataCatalogRepository(seedDataCatalog());
   const monitor = options.monitor ?? new InMemoryMonitorRepository({ rules: seedMonitorRules() });
+  const deadLetters = options.deadLetters;
   const audit = async (request: IncomingMessage, action: string, resource: string, detail: string): Promise<void> => {
     const record: AuditRecord = { id: `audit-${randomUUID().slice(0, 8)}`, tenantId: tenantOf(request), action, operator: operator(request), resource, detail, createdAt: new Date().toISOString() };
     await audits.create(record);
@@ -394,6 +399,46 @@ export function createPlatformHttpServer(options: PlatformHttpOptions = {}): Ser
         send(response, 200, null, traceId);
         return;
       }
+    }
+    // 事件持久死信：查询、筛选与人工重放请求；实际重试由原消费者组执行
+    if (url.pathname === "/api/v1/platform/event-dead-letters") {
+      if (!deadLetters) { send(response, 503, null, traceId, "事件死信存储未启用"); return; }
+      if (request.method === "GET") {
+        const page = Number(url.searchParams.get("page") ?? 1);
+        const size = Number(url.searchParams.get("size") ?? 20);
+        if (!Number.isInteger(page) || page < 1 || !Number.isInteger(size) || size < 1 || size > 200) {
+          send(response, 400, null, traceId, "page 需为不小于 1 的整数，size 需为 1-200 的整数"); return;
+        }
+        const consumerGroup = bounded(url.searchParams.get("consumerGroup"), "消费者组", 100);
+        const topic = text(url.searchParams.get("topic"));
+        if (topic && !(Object.values(EventTopic) as string[]).includes(topic)) { send(response, 400, null, traceId, "事件主题非法"); return; }
+        const status = text(url.searchParams.get("status"));
+        if (status && status !== "PENDING" && status !== "REPLAY_REQUESTED" && status !== "REPLAYED") {
+          send(response, 400, null, traceId, "死信状态需为 PENDING/REPLAY_REQUESTED/REPLAYED"); return;
+        }
+        const result = await deadLetters.list({
+          tenantId: tenantOf(request),
+          limit: size,
+          offset: (page - 1) * size,
+          ...(consumerGroup ? { consumerGroup } : {}),
+          ...(topic ? { topic: topic as EventTopicValue } : {}),
+          ...(status ? { status: status as DeadLetterStatus } : {}),
+        });
+        send(response, 200, { ...result, page, size }, traceId);
+        return;
+      }
+    }
+    const deadLetterReplay = url.pathname.match(/^\/api\/v1\/platform\/event-dead-letters\/([^/]+)\/replay$/);
+    if (deadLetterReplay && request.method === "POST") {
+      if (!deadLetters) { send(response, 503, null, traceId, "事件死信存储未启用"); return; }
+      const id = decodeURIComponent(deadLetterReplay[1] ?? "");
+      const existing = await deadLetters.find(id);
+      if (!existing || existing.event.tenantId !== tenantOf(request)) { send(response, 404, null, traceId, "事件死信不存在"); return; }
+      const requested = await deadLetters.requestReplay(id, operator(request));
+      if (!requested) { send(response, 409, null, traceId, "仅待处理死信可以申请重放"); return; }
+      await audit(request, "eventDeadLetter.replay", `eventDeadLetter:${id}`, `消费者组 ${requested.consumerGroup} 申请重放事件 ${requested.event.eventId}`);
+      send(response, 200, requested, traceId);
+      return;
     }
     // 运维监控（F3）：巡检状态、告警台账、告警规则与手动巡检
     if (request.method === "GET" && url.pathname === "/api/v1/platform/monitor/status") {

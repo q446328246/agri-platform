@@ -2,6 +2,7 @@ import type { DomainEvent, EventTopicValue } from "@agri/contracts";
 import { ulid } from "@agri/shared";
 
 import type { EventDispatcher } from "./subscriber.js";
+import type { DeadLetterStore } from "./dead-letter.js";
 import type { EventHandler, EventPublisher, EventSubscriber, PublishResult } from "./types.js";
 
 /**
@@ -219,6 +220,14 @@ export interface EventLogConsumerOptions {
   batchSize?: number;
   /** 拉取异常回调，缺省静默由下一轮重试 */
   onError?: (topic: string, error: Error) => void;
+  /** 持久死信存储；用于领取人工重放请求，死信写入由 dispatcher 的 deadLetter 注入 */
+  deadLetters?: DeadLetterStore;
+  /** 人工重放租约所有者，缺省为进程内唯一标识 */
+  replayOwner?: string;
+  /** 单轮最多领取的重放条数，默认 10 */
+  replayBatchSize?: number;
+  /** 重放租约时长，默认 60 秒 */
+  replayLeaseMs?: number;
 }
 
 /**
@@ -242,6 +251,14 @@ export class EventLogConsumer implements EventSubscriber {
 
   private readonly onError: ((topic: string, error: Error) => void) | undefined;
 
+  private readonly deadLetters: DeadLetterStore | undefined;
+
+  private readonly replayOwner: string;
+
+  private readonly replayBatchSize: number;
+
+  private readonly replayLeaseMs: number;
+
   private readonly offsets = new Map<string, number>();
 
   private timer: NodeJS.Timeout | undefined;
@@ -258,6 +275,10 @@ export class EventLogConsumer implements EventSubscriber {
     this.pollIntervalMs = options.pollIntervalMs ?? 1000;
     this.batchSize = options.batchSize ?? 50;
     this.onError = options.onError;
+    this.deadLetters = options.deadLetters;
+    this.replayOwner = options.replayOwner ?? ulid();
+    this.replayBatchSize = options.replayBatchSize ?? 10;
+    this.replayLeaseMs = options.replayLeaseMs ?? 60_000;
   }
 
   /** 是否处于消费中 */
@@ -292,15 +313,32 @@ export class EventLogConsumer implements EventSubscriber {
     await this.dispatcher.stop();
   }
 
+  /** 领取并执行本消费者组的人工重放请求；失败事件由分发器重新落入死信 */
+  private async replayDeadLetters(): Promise<void> {
+    if (!this.deadLetters) return;
+    const records = await this.deadLetters.claimReplay(
+      this.group,
+      this.replayOwner,
+      this.replayBatchSize,
+      this.replayLeaseMs,
+    );
+    for (const record of records) {
+      const result = await this.dispatcher.dispatch(record.event, { skipIdempotency: true });
+      if (result === "dead-lettered") continue;
+      await this.deadLetters.markReplayed(record.id);
+    }
+  }
+
   /**
-   * 执行一轮拉取：逐主题按位点读取并分发，每条处理成功后提交位点。
-   * @returns 本轮处理的事件条数
+   * 执行一轮拉取：先处理人工重放，再逐主题按位点读取并分发，每条处理成功后提交位点。
+   * @returns 本轮正常处理的事件条数
    */
   async pollOnce(): Promise<number> {
     if (this.polling) return 0;
     this.polling = true;
     let handled = 0;
     try {
+      await this.replayDeadLetters();
       for (const topic of this.topics) {
         // 首次使用某个主题时从已提交位点续读，重启后不会重复消费历史事件
         if (!this.offsets.has(topic)) {

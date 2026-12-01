@@ -5,13 +5,14 @@ import { EventTopic } from "@agri/contracts";
 import type { PrismaClientLike } from "@agri/db";
 import {
   buildHandlers,
+  createDeadLetterHandler,
   EventDispatcher,
   EventLogConsumer,
   IdempotencyGuard,
   InMemoryIdempotencyStore,
   registerHandler,
 } from "@agri/mq";
-import type { EventLogStore, OutboxService } from "@agri/mq";
+import type { DeadLetterStore, EventLogStore, OutboxService } from "@agri/mq";
 
 import { adjustEcPh } from "./ec-ph-adjust.js";
 import type { ExecutionRepository, PrescriptionExecution, PrescriptionPlanType } from "./execution.repository.js";
@@ -197,6 +198,8 @@ export interface DecisionConsumerOptions {
   /** 消费者组，缺省 decision-service；多副本共用一组即可共享位点 */
   group?: string;
   pollIntervalMs?: number;
+  /** 持久死信存储；重试耗尽与人工重放共用 */
+  deadLetters?: DeadLetterStore;
   /** 处理失败回调，缺省静默由下一轮重试 */
   onError?: (topic: string, eventId: string, error: Error, attempt: number) => void;
   /** 本地消息表（A18）；与 withTransaction 成对给出后 EC/pH 越限才会生成并发布调整处方 */
@@ -218,9 +221,11 @@ export function createDecisionEventConsumer(
   store: EventLogStore,
   options: DecisionConsumerOptions = {},
 ): { handler: DecisionEventConsumer; dispatcher: EventDispatcher; consumer: EventLogConsumer } {
+  const group = options.group ?? "decision-service";
   const dispatcher = new EventDispatcher({
     idempotency: new IdempotencyGuard(new InMemoryIdempotencyStore(), { prefix: "decision-service:idem:" }),
-    retry: { maxAttempts: 3, baseDelayMs: 50, maxDelayMs: 500, deadLetterAfterMaxAttempts: false },
+    retry: { maxAttempts: 3, baseDelayMs: 50, maxDelayMs: 500, deadLetterAfterMaxAttempts: options.deadLetters !== undefined },
+    ...(options.deadLetters ? { deadLetter: createDeadLetterHandler(options.deadLetters, group) } : {}),
     ...(options.onError ? { onError: options.onError } : {}),
   });
   const handler = new DecisionEventConsumer(
@@ -233,9 +238,10 @@ export function createDecisionEventConsumer(
     dispatcher.subscribe(registration.topic, registration.handler);
   }
   const consumer = new EventLogConsumer({
-    group: options.group ?? "decision-service",
+    group,
     store,
     dispatcher,
+    ...(options.deadLetters ? { deadLetters: options.deadLetters } : {}),
     // 订阅主题由处理器注册结果派生，新增回流主题时不必再改一遍订阅清单
     topics: registrations.map((registration) => registration.topic),
     ...(options.pollIntervalMs === undefined ? {} : { pollIntervalMs: options.pollIntervalMs }),

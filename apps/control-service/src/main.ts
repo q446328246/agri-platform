@@ -2,8 +2,8 @@ import "reflect-metadata";
 
 import { ALL_PERMISSIONS } from "@agri/contracts";
 import { PgClientAdapter, resolveDatabaseUrl } from "@agri/db";
-import { EventLogPublisher, InMemoryEventLogStore, OutboxService, PgEventLogStore } from "@agri/mq";
-import type { EventLogStore } from "@agri/mq";
+import { EventLogPublisher, InMemoryDeadLetterStore, InMemoryEventLogStore, OutboxService, PgDeadLetterStore, PgEventLogStore } from "@agri/mq";
+import type { DeadLetterStore, EventLogStore } from "@agri/mq";
 
 import { createControlEventConsumer } from "./consumer.js";
 import { InMemoryControlAuthorizationRepository, SqlControlAuthorizationRepository } from "./authorization.repository.js";
@@ -85,21 +85,25 @@ async function bootstrap(): Promise<void> {
   let commands: ControlCommandRepository;
   let authorizations: ControlAuthorizationRepository;
   let store: EventLogStore;
+  let deadLetters: DeadLetterStore;
   if (mode === "sql") {
     client = PgClientAdapter.fromUrl(resolveDatabaseUrl(process.env.DB_URL));
     await client.$connect();
     commands = new SqlControlCommandRepository(client);
     authorizations = new SqlControlAuthorizationRepository(client);
     store = new PgEventLogStore(client);
+    deadLetters = new PgDeadLetterStore(client);
   } else {
     commands = new InMemoryControlCommandRepository();
     authorizations = new InMemoryControlAuthorizationRepository();
     store = new InMemoryEventLogStore();
+    deadLetters = new InMemoryDeadLetterStore();
   }
 
   const tenantId = process.env.TENANT_ID?.trim() || DEFAULT_TENANT;
   const { consumer } = createControlEventConsumer(commands, store, {
     group: process.env.CONTROL_CONSUMER_GROUP ?? "control-service",
+    deadLetters,
     pollIntervalMs,
     // 越限补灌定额（D3 口径一）：缺省 15mm，在确认的 10–20 范围内，按土壤质地与作物需水调整
     supplementIrrigationMm: parseEnvNumber(process.env.AUTO_SUPPLEMENT_IRRIGATION_MM, 15),

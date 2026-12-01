@@ -4,13 +4,14 @@ import type { DomainEvent, PrescriptionIssuedPayload, ThresholdBreachedPayload }
 import { EventTopic } from "@agri/contracts";
 import {
   buildHandlers,
+  createDeadLetterHandler,
   EventDispatcher,
   EventLogConsumer,
   IdempotencyGuard,
   InMemoryIdempotencyStore,
   registerHandler,
 } from "@agri/mq";
-import type { EventLogStore } from "@agri/mq";
+import type { DeadLetterStore, EventLogStore } from "@agri/mq";
 
 import type { ControlCommand, ControlCommandRepository, ControlCommandType } from "./control.repository.js";
 import { executionPlanOf, validateCommandParameters } from "./command-spec.js";
@@ -306,6 +307,8 @@ export interface ControlConsumerOptions {
   /** 消费者组，缺省 control-service；多副本共用一组即可共享位点 */
   group?: string;
   pollIntervalMs?: number;
+  /** 持久死信存储；重试耗尽与人工重放共用 */
+  deadLetters?: DeadLetterStore;
   /** 越限补灌定额（毫米）：D3 口径一固定补灌量，缺省 DEFAULT_SUPPLEMENT_IRRIGATION_MM，按土壤质地与作物需水调整 */
   supplementIrrigationMm?: number;
   /**
@@ -330,9 +333,11 @@ export function createControlEventConsumer(
   store: EventLogStore,
   options: ControlConsumerOptions = {},
 ): { handler: ControlCommandConsumer; dispatcher: EventDispatcher; consumer: EventLogConsumer } {
+  const group = options.group ?? "control-service";
   const dispatcher = new EventDispatcher({
     idempotency: new IdempotencyGuard(new InMemoryIdempotencyStore(), { prefix: "control-service:idem:" }),
-    retry: { maxAttempts: 3, baseDelayMs: 50, maxDelayMs: 500, deadLetterAfterMaxAttempts: false },
+    retry: { maxAttempts: 3, baseDelayMs: 50, maxDelayMs: 500, deadLetterAfterMaxAttempts: options.deadLetters !== undefined },
+    ...(options.deadLetters ? { deadLetter: createDeadLetterHandler(options.deadLetters, group) } : {}),
     ...(options.onError ? { onError: options.onError } : {}),
   });
   const handler = new ControlCommandConsumer(
@@ -346,9 +351,10 @@ export function createControlEventConsumer(
     dispatcher.subscribe(registration.topic, registration.handler);
   }
   const consumer = new EventLogConsumer({
-    group: options.group ?? "control-service",
+    group,
     store,
     dispatcher,
+    ...(options.deadLetters ? { deadLetters: options.deadLetters } : {}),
     topics: registrations.map((registration) => registration.topic),
     ...(options.pollIntervalMs === undefined ? {} : { pollIntervalMs: options.pollIntervalMs }),
   });

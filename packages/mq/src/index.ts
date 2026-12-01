@@ -25,7 +25,22 @@ export {
 export type { IdempotencyStore } from "./idempotency.js";
 
 export { EventDispatcher } from "./subscriber.js";
-export type { EventDispatcherOptions } from "./subscriber.js";
+export type { EventDispatchOptions, EventDispatchResult, EventDispatcherOptions } from "./subscriber.js";
+
+export {
+  createDeadLetterHandler,
+  InMemoryDeadLetterStore,
+  PgDeadLetterStore,
+} from "./dead-letter.js";
+export type {
+  DeadLetterPage,
+  DeadLetterQuery,
+  DeadLetterRecord,
+  DeadLetterSqlClient,
+  DeadLetterStatus,
+  DeadLetterStore,
+  SaveDeadLetterInput,
+} from "./dead-letter.js";
 
 export {
   InMemoryOutboxStore,

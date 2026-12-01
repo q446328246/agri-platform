@@ -28,8 +28,8 @@ export const DEFAULT_RETRY_POLICY: RetryPolicy = {
   deadLetterAfterMaxAttempts: true,
 };
 
-/** 死信处理契约：由消费者实现业务补偿 */
-export type DeadLetterHandler = (event: DomainEvent<unknown>, error: Error) => Promise<void>;
+/** 死信处理契约；返回前必须已持久接管事件，否则消费位点不能提交 */
+export type DeadLetterHandler = (event: DomainEvent<unknown>, error: Error, attempts: number) => Promise<void>;
 
 /** 消息总线配置 */
 export interface MqConfig {

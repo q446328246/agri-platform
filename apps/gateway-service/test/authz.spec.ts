@@ -53,6 +53,8 @@ describe("网关路由鉴权策略", () => {
     expect(resolveRouteRule("GET", "/api/v1/auth/users")).toEqual({ kind: "permission", code: "system:user" });
     expect(resolveRouteRule("PUT", "/api/v1/platform/roles/role-admin")).toEqual({ kind: "permission", code: "system:role" });
     expect(resolveRouteRule("GET", "/api/v1/platform/audit-logs")).toEqual({ kind: "permission", code: "system:audit" });
+    expect(resolveRouteRule("GET", "/api/v1/platform/event-dead-letters")).toEqual({ kind: "permission", code: "system:monitor" });
+    expect(resolveRouteRule("POST", "/api/v1/platform/event-dead-letters/dead-1/replay")).toEqual({ kind: "permission", code: "system:monitor" });
   });
 
   it("剥离 Bearer 前缀", () => {

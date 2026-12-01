@@ -4,13 +4,14 @@ import { buildMessageDraft, EventTopic, MESSAGE_LEVEL_RANK } from "@agri/contrac
 import type { DomainEvent } from "@agri/contracts";
 import {
   buildHandlers,
+  createDeadLetterHandler,
   EventDispatcher,
   EventLogConsumer,
   IdempotencyGuard,
   InMemoryIdempotencyStore,
   registerHandler,
 } from "@agri/mq";
-import type { EventLogStore } from "@agri/mq";
+import type { DeadLetterStore, EventLogStore } from "@agri/mq";
 import { ulid } from "@agri/shared";
 
 import type { MessageRecord, MessageRepository } from "./message.repository.js";
@@ -143,6 +144,8 @@ export interface MessageConsumerOptions {
   /** 消费者组，缺省 message-service；多副本共用一组即可共享位点 */
   group?: string;
   pollIntervalMs?: number;
+  /** 持久死信存储；重试耗尽与人工重放共用 */
+  deadLetters?: DeadLetterStore;
   /** 订阅偏好仓储，缺省全部启用 */
   preferences?: MessagePreferenceRepository;
   /** 处理失败回调，缺省静默由下一轮重试 */
@@ -160,9 +163,11 @@ export function createMessageEventConsumer(
   store: EventLogStore,
   options: MessageConsumerOptions = {},
 ): { handler: MessageEventConsumer; dispatcher: EventDispatcher; consumer: EventLogConsumer } {
+  const group = options.group ?? "message-service";
   const dispatcher = new EventDispatcher({
     idempotency: new IdempotencyGuard(new InMemoryIdempotencyStore(), { prefix: "message-service:idem:" }),
-    retry: { maxAttempts: 3, baseDelayMs: 50, maxDelayMs: 500, deadLetterAfterMaxAttempts: false },
+    retry: { maxAttempts: 3, baseDelayMs: 50, maxDelayMs: 500, deadLetterAfterMaxAttempts: options.deadLetters !== undefined },
+    ...(options.deadLetters ? { deadLetter: createDeadLetterHandler(options.deadLetters, group) } : {}),
     ...(options.onError ? { onError: options.onError } : {}),
   });
   const handler = new MessageEventConsumer(messages, options.preferences ?? new InMemoryMessagePreferenceRepository());
@@ -171,9 +176,10 @@ export function createMessageEventConsumer(
     dispatcher.subscribe(registration.topic, registration.handler);
   }
   const consumer = new EventLogConsumer({
-    group: options.group ?? "message-service",
+    group,
     store,
     dispatcher,
+    ...(options.deadLetters ? { deadLetters: options.deadLetters } : {}),
     topics: registrations.map((registration) => registration.topic),
     ...(options.pollIntervalMs === undefined ? {} : { pollIntervalMs: options.pollIntervalMs }),
   });

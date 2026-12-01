@@ -1,8 +1,8 @@
 import "reflect-metadata";
 
 import { PgClientAdapter, resolveDatabaseUrl } from "@agri/db";
-import { InMemoryEventLogStore, PgEventLogStore } from "@agri/mq";
-import type { EventLogStore } from "@agri/mq";
+import { InMemoryDeadLetterStore, InMemoryEventLogStore, PgDeadLetterStore, PgEventLogStore } from "@agri/mq";
+import type { DeadLetterStore, EventLogStore } from "@agri/mq";
 
 import { createTraceEventConsumer } from "./consumer.js";
 import { createTraceHttpServer } from "./http.js";
@@ -30,18 +30,22 @@ async function bootstrap(): Promise<void> {
   let client: PgClientAdapter | undefined;
   let records: TraceRepository;
   let store: EventLogStore;
+  let deadLetters: DeadLetterStore;
   if (mode === "sql") {
     client = PgClientAdapter.fromUrl(resolveDatabaseUrl(process.env.DB_URL));
     await client.$connect();
     records = new SqlTraceRepository(client);
     store = new PgEventLogStore(client);
+    deadLetters = new PgDeadLetterStore(client);
   } else {
     records = new InMemoryTraceRepository();
     store = new InMemoryEventLogStore();
+    deadLetters = new InMemoryDeadLetterStore();
   }
 
   const { consumer } = createTraceEventConsumer(records, store, {
     group: process.env.TRACE_CONSUMER_GROUP ?? "trace-service",
+    deadLetters,
     pollIntervalMs,
     onError: (topic, eventId, error, attempt) => {
       console.error(`[trace-service] 事件处理失败 topic=${topic} eventId=${eventId} attempt=${attempt}`, error.message);

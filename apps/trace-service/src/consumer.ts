@@ -4,13 +4,14 @@ import type { DomainEvent, FertilizationFinishedPayload, IrrigationFinishedPaylo
 import { EventTopic } from "@agri/contracts";
 import {
   buildHandlers,
+  createDeadLetterHandler,
   EventDispatcher,
   EventLogConsumer,
   IdempotencyGuard,
   InMemoryIdempotencyStore,
   registerHandler,
 } from "@agri/mq";
-import type { EventLogStore } from "@agri/mq";
+import type { DeadLetterStore, EventLogStore } from "@agri/mq";
 
 import type { TraceRecord, TraceRepository } from "./repository.js";
 import { FERTILIZATION_EVENT, IRRIGATION_EVENT, PRESCRIPTION_EVENT } from "./repository.js";
@@ -118,6 +119,8 @@ export interface TraceConsumerOptions {
   /** 消费者组，缺省 trace-service；多副本共用一组即可共享位点 */
   group?: string;
   pollIntervalMs?: number;
+  /** 持久死信存储；重试耗尽与人工重放共用 */
+  deadLetters?: DeadLetterStore;
   /** 处理失败回调，缺省静默由下一轮重试 */
   onError?: (topic: string, eventId: string, error: Error, attempt: number) => void;
 }
@@ -133,9 +136,11 @@ export function createTraceEventConsumer(
   store: EventLogStore,
   options: TraceConsumerOptions = {},
 ): { handler: TraceEventConsumer; dispatcher: EventDispatcher; consumer: EventLogConsumer } {
+  const group = options.group ?? "trace-service";
   const dispatcher = new EventDispatcher({
     idempotency: new IdempotencyGuard(new InMemoryIdempotencyStore(), { prefix: "trace-service:idem:" }),
-    retry: { maxAttempts: 3, baseDelayMs: 50, maxDelayMs: 500, deadLetterAfterMaxAttempts: false },
+    retry: { maxAttempts: 3, baseDelayMs: 50, maxDelayMs: 500, deadLetterAfterMaxAttempts: options.deadLetters !== undefined },
+    ...(options.deadLetters ? { deadLetter: createDeadLetterHandler(options.deadLetters, group) } : {}),
     ...(options.onError ? { onError: options.onError } : {}),
   });
   const handler = new TraceEventConsumer(records);
@@ -144,9 +149,10 @@ export function createTraceEventConsumer(
     dispatcher.subscribe(registration.topic, registration.handler);
   }
   const consumer = new EventLogConsumer({
-    group: options.group ?? "trace-service",
+    group,
     store,
     dispatcher,
+    ...(options.deadLetters ? { deadLetters: options.deadLetters } : {}),
     topics: registrations.map((registration) => registration.topic),
     ...(options.pollIntervalMs === undefined ? {} : { pollIntervalMs: options.pollIntervalMs }),
   });

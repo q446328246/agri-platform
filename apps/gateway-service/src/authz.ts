@@ -96,6 +96,7 @@ export function resolveRouteRule(method: string, pathname: string): RouteRule {
   if (matchesPrefix(path, "/api/v1/platform/roles")) return { kind: "permission", code: "system:role" };
   if (matchesPrefix(path, "/api/v1/platform/audit-logs")) return { kind: "permission", code: "system:audit" };
   if (matchesPrefix(path, "/api/v1/platform/backups")) return { kind: "permission", code: "system:backup" };
+  if (matchesPrefix(path, "/api/v1/platform/event-dead-letters")) return { kind: "permission", code: "system:monitor" };
   // 数据字典与资产目录（方案 11.4）：读写同码，与 platform-service 的 pathPermissions 同口径
   if (matchesPrefix(path, "/api/v1/platform/data-assets") || matchesPrefix(path, "/api/v1/platform/data-dictionary")) return { kind: "permission", code: "system:data" };
   if (matchesPrefix(path, "/api/v1/platform/tenant") || matchesPrefix(path, "/api/v1/platform/permissions")) return { kind: "session" };

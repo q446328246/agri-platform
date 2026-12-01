@@ -2,7 +2,7 @@ import "reflect-metadata";
 
 import { ALL_PERMISSIONS } from "@agri/contracts";
 import { PgClientAdapter, resolveDatabaseUrl } from "@agri/db";
-import { EventLogPublisher, OutboxService, PgEventLogStore, setDefaultPublisher } from "@agri/mq";
+import { EventLogPublisher, OutboxService, PgDeadLetterStore, PgEventLogStore, setDefaultPublisher } from "@agri/mq";
 import type { EventLogStore } from "@agri/mq";
 import { configureDecorators, LoggerService } from "@agri/observability";
 
@@ -163,6 +163,7 @@ async function bootstrap(): Promise<void> {
     const fetchPlotArea = createPlotAreaFetcher(process.env.PLOT_SERVICE_URL ?? "http://127.0.0.1:3002");
     // 中继把本地消息表投递到共享事件日志，其他服务据此消费处方事件
     const store: EventLogStore = new PgEventLogStore(client);
+    const deadLetters = new PgDeadLetterStore(client);
     const publisher = new EventLogPublisher(store, { tenantId, traceId: "decision-relay", producer: "decision" });
     const relay = new OutboxService(outbox, publisher, { tenantId, traceId: "decision-relay", producer: "decision" });
     relay.start();
@@ -204,6 +205,7 @@ async function bootstrap(): Promise<void> {
     // 同时消费遥测越限事件（A18）：EC/pH 偏离生成保守配比调整处方，复用同一条消息表中继发布
     const { consumer } = createDecisionEventConsumer(executions, prescriptions, store, {
       group: process.env.DECISION_CONSUMER_GROUP ?? "decision-service",
+      deadLetters,
       pollIntervalMs: Number(process.env.DECISION_POLL_INTERVAL_MS ?? 1000),
       outbox: relay,
       withTransaction: (run) => client.$transaction(run),

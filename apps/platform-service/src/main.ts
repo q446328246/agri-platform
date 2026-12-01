@@ -1,7 +1,8 @@
 import 'reflect-metadata';
 
 import { PgClientAdapter, resolveDatabaseUrl } from '@agri/db';
-import { EventLogPublisher, PgEventLogStore } from '@agri/mq';
+import { EventLogPublisher, InMemoryDeadLetterStore, PgDeadLetterStore, PgEventLogStore } from '@agri/mq';
+import type { DeadLetterStore } from '@agri/mq';
 
 import { createPlatformHttpServer } from './http.js';
 import { InMemoryAuditRepository, InMemoryRoleRepository, resolveAuditRetentionDays, seedRoles, SqlAuditRepository, SqlRoleRepository } from './role.repository.js';
@@ -38,6 +39,7 @@ async function bootstrap(): Promise<void> {
   let audits: AuditRepository;
   let catalog: DataCatalogRepository;
   let monitor: MonitorRepository;
+  let deadLetters: DeadLetterStore;
   if (mode === 'sql') {
     client = PgClientAdapter.fromUrl(resolveDatabaseUrl(process.env.DB_URL));
     await client.$connect();
@@ -47,11 +49,13 @@ async function bootstrap(): Promise<void> {
     // 数据目录种子随迁移 058 落库（只写不应用，部署点名后生效），启动期不重复写入
     catalog = new SqlDataCatalogRepository(client);
     monitor = new SqlMonitorRepository(client);
+    deadLetters = new PgDeadLetterStore(client);
   } else {
     roles = new InMemoryRoleRepository(seedRoles());
     audits = new InMemoryAuditRepository();
     catalog = new InMemoryDataCatalogRepository(seedDataCatalog());
     monitor = new InMemoryMonitorRepository({ rules: seedMonitorRules() });
+    deadLetters = new InMemoryDeadLetterStore();
   }
 
   // 运维巡检（F3）：SQL 模式告警/恢复经事件日志投递给消息中心；内存模式只更新状态与台账
@@ -73,7 +77,7 @@ async function bootstrap(): Promise<void> {
     engine.start();
   }
 
-  const server = createPlatformHttpServer({ roles, audits, catalog, monitor, ...(engine ? { monitorCheck: engine.checkNow } : {}) });
+  const server = createPlatformHttpServer({ roles, audits, catalog, monitor, deadLetters, ...(engine ? { monitorCheck: engine.checkNow } : {}) });
   server.listen(port, '127.0.0.1', () => console.log(`platform-service HTTP started on ${port}（${mode === 'sql' ? 'SQL 持久化' : '内存实现'}）`));
 
   // 审计留存清理：只删超过留存期的行，留存期内的审计一条不动

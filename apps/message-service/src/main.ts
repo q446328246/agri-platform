@@ -1,8 +1,8 @@
 import "reflect-metadata";
 
 import { PgClientAdapter, resolveDatabaseUrl } from "@agri/db";
-import { InMemoryEventLogStore, PgEventLogStore } from "@agri/mq";
-import type { EventLogStore } from "@agri/mq";
+import { InMemoryDeadLetterStore, InMemoryEventLogStore, PgDeadLetterStore, PgEventLogStore } from "@agri/mq";
+import type { DeadLetterStore, EventLogStore } from "@agri/mq";
 
 import { createMessageEventConsumer } from "./consumer.js";
 import { createMessageHttpServer } from "./http.js";
@@ -34,20 +34,24 @@ async function bootstrap(): Promise<void> {
   let messages: MessageRepository;
   let preferences: MessagePreferenceRepository;
   let store: EventLogStore;
+  let deadLetters: DeadLetterStore;
   if (mode === "sql") {
     client = PgClientAdapter.fromUrl(resolveDatabaseUrl(process.env.DB_URL));
     await client.$connect();
     messages = new SqlMessageRepository(client);
     preferences = new SqlMessagePreferenceRepository(client);
     store = new PgEventLogStore(client);
+    deadLetters = new PgDeadLetterStore(client);
   } else {
     messages = new InMemoryMessageRepository();
     preferences = new InMemoryMessagePreferenceRepository();
     store = new InMemoryEventLogStore();
+    deadLetters = new InMemoryDeadLetterStore();
   }
 
   const { consumer } = createMessageEventConsumer(messages, store, {
     group: process.env.MESSAGE_CONSUMER_GROUP ?? "message-service",
+    deadLetters,
     pollIntervalMs,
     preferences,
     onError: (topic, eventId, error, attempt) => {
