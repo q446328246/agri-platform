@@ -22,7 +22,8 @@ import { toIsoTimestamp } from "@agri/shared";
  *  PAUSE/RESUME 通过 parameters.targetCommandId 指向目标指令，结单时联动目标状态（迁移 050） */
 export type ControlCommandType =
   | "SEEDING" | "IRRIGATION" | "WEEDING" | "FERTILIZATION" | "ESTOP"
-  | "PAUSE" | "RESUME" | "RETURN_HOME" | "POWER_OFF" | "TOOL_SWITCH" | "TILLAGE";
+  | "PAUSE" | "RESUME" | "RETURN_HOME" | "POWER_OFF" | "TOOL_SWITCH" | "TILLAGE"
+  | "SYNC_TIME";
 
 /** 指令状态；CANCELLED 是未执行先撤回（自动停灌/人工取消），与 FAILED 的执行失败分开记；
  *  PAUSED 是作业中断（方案 8.8 续作补作的前半段），仍属在途，可恢复/结单/失败收口 */

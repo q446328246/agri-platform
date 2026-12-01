@@ -258,8 +258,20 @@ export function createIotHttpServer(dependencies: IotDependencies = {}): Server 
         return;
       }
 
-      const match = url.pathname.match(/^\/api\/v1\/devices\/([^/]+)(\/commands)?$/);
+      const match = url.pathname.match(/^\/api\/v1\/devices\/([^/]+)(\/commands|\/firmware)?$/);
       const id = match?.[1];
+      // OTA 升级登记：记录目标固件版本并回写当前版本；真正的刷写由设备/厂商通道完成（B 类）
+      if (id && match?.[2] === "/firmware" && req.method === "POST") {
+        const current = await devices.find(tenantId, id);
+        if (!current) { send(res, 404, null, traceId, "设备不存在"); return; }
+        const body = await json(req);
+        const targetVersion = text(body.targetVersion ?? body.firmwareVersion);
+        if (!targetVersion || targetVersion.length > 64) { send(res, 400, null, traceId, "目标固件版本需为 1~64 个字符"); return; }
+        // 登记即把台账版本推进到目标版本：平台侧如实记下「已按此版本下发」，真机刷写结果由设备回执核实
+        const updated = await devices.update(tenantId, id, { firmwareVersion: targetVersion });
+        send(res, 202, { deviceId: id, targetVersion, previousVersion: current.firmwareVersion ?? null, ...(updated ? { device: publicDevice(updated) } : {}) }, traceId);
+        return;
+      }
       if (id && match?.[2] === "/commands" && req.method === "POST") {
         // 在册校验按租户查：别家农场的设备号在这里等同于不存在
         if (!(await devices.find(tenantId, id))) { send(res, 404, null, traceId, "设备不存在"); return; }
@@ -300,6 +312,11 @@ export function createIotHttpServer(dependencies: IotDependencies = {}): Server 
         if (body.plotCode !== undefined) {
           if (typeof body.plotCode !== "string") { send(res, 400, null, traceId, "地块编码需为字符串，空串表示解绑地块"); return; }
           input.plotCode = body.plotCode.trim();
+        }
+        if (body.firmwareVersion !== undefined) {
+          const version = text(body.firmwareVersion);
+          if (!version || version.length > 64) { send(res, 400, null, traceId, "固件版本需为 1~64 个字符"); return; }
+          input.firmwareVersion = version;
         }
         const nextProtocol = body.protocol === undefined ? current.protocol : (text(body.protocol) as DeviceProtocol);
         if (!DEVICE_PROTOCOLS.includes(nextProtocol)) { send(res, 400, null, traceId, `接入协议需为 ${DEVICE_PROTOCOLS.join("/")}`); return; }

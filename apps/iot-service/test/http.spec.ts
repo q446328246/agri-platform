@@ -615,4 +615,27 @@ describe("MQTT 设备连接配置", () => {
     expect(renamedAccount.status).toBe(400);
     expect(provision).toHaveBeenCalledTimes(1);
   });
+
+  it("OTA 升级登记：记录目标版本并回写当前版本，未知设备 404、缺版本 400", async () => {
+    const base = await start(createIotHttpServer());
+    const created = await fetch(`${base}/api/v1/devices`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ deviceNo: "DZ-OTA-001", name: "OTA 水泵", type: "IRRIGATION_PUMP", status: "ONLINE" }),
+    });
+    const id = (await jsonOf(created)).data.id as string;
+
+    const missingVersion = await fetch(`${base}/api/v1/devices/${id}/firmware`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({}) });
+    expect(missingVersion.status).toBe(400);
+
+    const ok = await fetch(`${base}/api/v1/devices/${id}/firmware`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ targetVersion: "v2.3.1" }) });
+    expect(ok.status).toBe(202);
+    expect((await jsonOf(ok)).data).toMatchObject({ deviceId: id, targetVersion: "v2.3.1", previousVersion: null });
+
+    const detail = await fetch(`${base}/api/v1/devices/${id}`);
+    expect((await jsonOf(detail)).data.firmwareVersion).toBe("v2.3.1");
+
+    const missingDevice = await fetch(`${base}/api/v1/devices/no-such/firmware`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ targetVersion: "v9" }) });
+    expect(missingDevice.status).toBe(404);
+  });
 });

@@ -134,7 +134,7 @@ describe("SqlDeviceRepository", () => {
     const created = await new SqlDeviceRepository(client).create(OTHER_TENANT, { deviceNo: "DZ-N-001", name: "新墒情站", type: "SOIL_SENSOR", status: "OFFLINE", plotCode: EAST_1 });
     const insert = calls.find((call) => call.query.includes("INSERT INTO devices"));
     expect(insert).toBeDefined();
-    expect(insert!.query).toContain("last_seen_at, created_at, updated_at");
+    expect(insert!.query).toContain("last_seen_at, firmware_version, created_at, updated_at");
     expect(insert!.params.slice(0, 9)).toEqual([created.id, OTHER_TENANT, "DZ-N-001", "新墒情站", "SOIL_SENSOR", "OFFLINE", EAST_1, "HTTP", "HTTP_CALLBACK"]);
     expect(created.id.startsWith("device-")).toBe(true);
     expect(created.tenantId).toBe(OTHER_TENANT);
@@ -194,7 +194,7 @@ describe("SqlDeviceRepository", () => {
       async $queryRawUnsafe<T>(query: string, ...params: unknown[]) {
         calls.push({ query, params });
         if (!query.includes("UPDATE")) return [current] as T;
-        return [{ ...current, name: params[0], type: params[1], status: params[2], plot_code: params[3], protocol: params[4], driver_id: params[5], binding_json: params[6], mqtt_config_json: params[7], plc_config_json: params[8], updated_at: params[9] }] as T;
+        return [{ ...current, name: params[0], type: params[1], status: params[2], plot_code: params[3], protocol: params[4], driver_id: params[5], binding_json: params[6], mqtt_config_json: params[7], plc_config_json: params[8], firmware_version: params[9], updated_at: params[10] }] as T;
       },
       async $executeRawUnsafe(query: string, ...params: unknown[]) {
         calls.push({ query, params });
@@ -206,17 +206,17 @@ describe("SqlDeviceRepository", () => {
     const statement = calls.find((call) => call.query.includes("UPDATE devices"));
     expect(statement).toBeDefined();
     expect(statement!.query).toContain("RETURNING");
-    expect(statement!.query).toContain("updated_at = $10::timestamptz");
-    expect(statement!.query).toContain("WHERE tenant_id = $11 AND id = $12");
+    expect(statement!.query).toContain("updated_at = $11::timestamptz");
+    expect(statement!.query).toContain("WHERE tenant_id = $12 AND id = $13");
     // 名称与类型没传，参数里仍是当前行的取值；解绑地块写成空串而不是 NULL
     expect(statement!.params.slice(0, 4)).toEqual(["甲", "SOIL_SENSOR", "OFFLINE", ""]);
     // 没传协议与连接：沿用当前行的 HTTP 驱动，三种连接容器均为 NULL
     expect(statement!.params.slice(4, 9)).toEqual(["HTTP", "HTTP_CALLBACK", null, null, null]);
-    expect(statement!.params.slice(10)).toEqual([DEFAULT_TENANT, "device-a"]);
+    expect(statement!.params.slice(11)).toEqual([DEFAULT_TENANT, "device-a"]);
     expect(updated).toMatchObject({ id: "device-a", tenantId: DEFAULT_TENANT, deviceNo: "DZ-A-1", name: "甲", type: "SOIL_SENSOR", status: "OFFLINE", protocol: "HTTP", driverId: "HTTP_CALLBACK" });
     expect(updated!.plotCode).toBeUndefined();
     expect(updated!.binding).toBeUndefined();
-    expect(updated!.updatedAt).toBe(String(statement!.params[9]));
+    expect(updated!.updatedAt).toBe(String(statement!.params[10]));
   });
 
   it("设备不存在时更新返回 null，不发写语句", async () => {

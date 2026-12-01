@@ -35,7 +35,7 @@ import type { ControlCommand, ControlCommandRepository, ControlCommandStatus, Co
 
 const COMMAND_TYPES: ControlCommandType[] = [
   "SEEDING", "IRRIGATION", "WEEDING", "FERTILIZATION", "ESTOP",
-  "PAUSE", "RESUME", "RETURN_HOME", "POWER_OFF", "TOOL_SWITCH", "TILLAGE",
+  "PAUSE", "RESUME", "RETURN_HOME", "POWER_OFF", "TOOL_SWITCH", "TILLAGE", "SYNC_TIME",
 ];
 
 /** 回执可上报的目标状态；SENT 由 dispatch 负责，不算回执；PAUSED 是设备自主暂停上报 */

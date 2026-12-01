@@ -157,6 +157,7 @@ describe("createMqttBroker", () => {
       expect(client.subscriptions).toEqual([
         { topic: "agri/tenant-demo/+/telemetry", options: { qos: 1 } },
         { topic: "agri/tenant-demo/+/receipt", options: { qos: 1 } },
+        { topic: "agri/tenant-demo/+/presence", options: { qos: 1 } },
       ]);
       void broker.publishCommand("DEV-001", { id: "cmd-1" });
       expect(client.published[0]!.topic).toBe("agri/tenant-demo/DEV-001/command");
@@ -165,13 +166,14 @@ describe("createMqttBroker", () => {
     }
   });
 
-  it("start 后同时订阅遥测与回执 topic（QoS 1）", () => {
+  it("start 后同时订阅遥测、回执与 presence topic（QoS 1）", () => {
     const { broker, client, infos } = createHarness();
     broker.start();
     client.emit("connect");
     expect(client.subscriptions).toEqual([
       { topic: "agri/tenant-demo/+/telemetry", options: { qos: 1 } },
       { topic: "agri/tenant-demo/+/receipt", options: { qos: 1 } },
+      { topic: "agri/tenant-demo/+/presence", options: { qos: 1 } },
     ]);
     expect(infos.some((entry) => entry.message.includes("已订阅"))).toBe(true);
   });
@@ -500,5 +502,35 @@ describe("createMqttBroker", () => {
     const { broker, client } = createHarness();
     await broker.stop();
     expect(client.ended).toBe(true);
+  });
+
+  it("遥测入站触发 onDeviceActivity，点亮真实设备在线", async () => {
+    const onDeviceActivity = vi.fn();
+    const { broker, receive } = createHarness({ onDeviceActivity });
+    broker.start();
+    receive("agri/tenant-demo/DEV-001/telemetry", JSON.stringify({ metric: "soilMoisture", value: 30 }));
+    await vi.waitFor(() => expect(onDeviceActivity).toHaveBeenCalledWith("DEV-001"));
+  });
+
+  it("presence 遗嘱消息按 payload.status 上报离线，解析失败默认离线", async () => {
+    const onDevicePresence = vi.fn();
+    const { broker, receive } = createHarness({ onDevicePresence });
+    broker.start();
+    receive("agri/tenant-demo/DEV-001/presence", JSON.stringify({ status: "ONLINE" }));
+    receive("agri/tenant-demo/DEV-001/presence", JSON.stringify({ status: "OFFLINE" }));
+    receive("agri/tenant-demo/DEV-002/presence", "offline"); // 非 JSON 遗嘱
+    await vi.waitFor(() => expect(onDevicePresence).toHaveBeenCalledTimes(3));
+    expect(onDevicePresence).toHaveBeenNthCalledWith(1, "DEV-001", "ONLINE");
+    expect(onDevicePresence).toHaveBeenNthCalledWith(2, "DEV-001", "OFFLINE");
+    expect(onDevicePresence).toHaveBeenNthCalledWith(3, "DEV-002", "OFFLINE");
+  });
+
+  it("presence 消息不入业务转发队列，不调用遥测/控制服务", async () => {
+    const onDevicePresence = vi.fn();
+    const { broker, requests, receive } = createHarness({ onDevicePresence });
+    broker.start();
+    receive("agri/tenant-demo/DEV-001/presence", JSON.stringify({ status: "OFFLINE" }));
+    await vi.waitFor(() => expect(onDevicePresence).toHaveBeenCalledTimes(1));
+    expect(requests).toHaveLength(0);
   });
 });

@@ -112,7 +112,8 @@ export function getControlTypeText(type: string): string {
     RETURN_HOME: '返航',
     POWER_OFF: '断电',
     TOOL_SWITCH: '切换机具',
-    TILLAGE: '耕整地'
+    TILLAGE: '耕整地',
+    SYNC_TIME: '校时'
   }
   return map[type] || type
 }

@@ -1,4 +1,5 @@
 import { isJobCommandType } from "@agri/contracts";
+import { diffAlarmWord, type AlarmBitChange } from "./alarm-word.js";
 import { fieldGatewayProtocols, getModbusProfile, isPlcProtocol, readModbusBinding } from "./device-binding.js";
 import type { ModbusBinding } from "./device-binding.js";
 import { ModbusTcpClient, combineUint32 } from "./modbus-tcp.js";
@@ -98,6 +99,8 @@ export interface FieldGatewayOptions {
   now?: () => number;
   /** MQTT 指令下发（A2）：领取指令后向设备 command topic 补发一条，与 Modbus 线圈下发并存；缺省不发 */
   publishCommand?: ((deviceNo: string, command: unknown) => void) | undefined;
+  /** 报警字变化回调：某位 0→1/1→0 时触发，供上层转告警/消息；缺省在控制台留一行 */
+  onAlarmChange?: (device: Device, change: AlarmBitChange) => void;
 }
 
 /** 网关用到的 Modbus 主站能力，`ModbusTcpClient` 的子集，便于测试替身 */
@@ -105,6 +108,8 @@ export interface ModbusClientLike {
   readDiscreteInputs(address: number, quantity: number): Promise<boolean[]>;
   readHoldingRegisters(address: number, quantity: number): Promise<number[]>;
   writeCoil(address: number, on: boolean): Promise<void>;
+  /** 写多个保持寄存器（校时用）；替身可不实现，写时间时会降级为「无点位写入」 */
+  writeRegisters?(address: number, values: number[]): Promise<void>;
   close(): Promise<void>;
 }
 
@@ -115,12 +120,20 @@ interface FieldProfile {
   faultPoint: PlcPoint;
   faultLabel: string;
   meter: (PlcMeter & { point: PlcPoint }) | null;
+  /** 报警字（可选）：离散输入起始地址与位数，用于按位异或检测报警位变化 */
+  alarmWord: { point: PlcPoint; bits: number } | null;
+  /** 校时点位（可选）：保持寄存器起始地址，SYNC_TIME 把当前时间写入 */
+  timePoint: PlcPoint | null;
 }
 
 interface FieldClientLike {
   writeBoolean(point: PlcPoint, value: boolean): Promise<void>;
   readBoolean(point: PlcPoint): Promise<boolean>;
   readMeter(point: PlcPoint, meter: PlcMeter): Promise<number>;
+  /** 读报警字：从起始离散输入读 bits 位打包成 bitmask */
+  readAlarmWord(point: PlcPoint, bits: number): Promise<number>;
+  /** 写设备时间（秒级时间戳）：返回写入的时间戳，无可写点位时返回 null 表示降级确认 */
+  writeTime(point: PlcPoint, epochSec: number): Promise<number | null>;
   close(): Promise<void>;
 }
 
@@ -143,6 +156,23 @@ class ModbusFieldClient implements FieldClientLike {
     return combineUint32(high, low) * meter.scale;
   }
 
+  async readAlarmWord(point: PlcPoint, bits: number): Promise<number> {
+    const inputs = await this.client.readDiscreteInputs(Number(point), bits);
+    let word = 0;
+    for (let bit = 0; bit < bits; bit += 1) if (inputs[bit]) word |= 1 << bit;
+    return word >>> 0;
+  }
+
+  async writeTime(point: PlcPoint, epochSec: number): Promise<number | null> {
+    // 无写寄存器能力的替身/主站降级为「无点位写入」，调用方据此仅确认不落值
+    if (!this.client.writeRegisters) return null;
+    const seconds = Math.max(0, Math.floor(epochSec)) >>> 0;
+    const high = (seconds >>> 16) & 0xffff;
+    const low = seconds & 0xffff;
+    await this.client.writeRegisters(Number(point), [high, low]);
+    return seconds;
+  }
+
   async close(): Promise<void> {
     await this.client.close();
   }
@@ -161,6 +191,16 @@ class PlcFieldClient implements FieldClientLike {
 
   readMeter(point: PlcPoint, meter: PlcMeter): Promise<number> {
     return this.client.readMeter(point, meter);
+  }
+
+  async readAlarmWord(): Promise<number> {
+    // PLC 驱动暂无多报警字读取通道，返回 0 表示不参与报警字异或
+    return 0;
+  }
+
+  async writeTime(): Promise<number | null> {
+    // PLC 驱动暂无通用校时写点通道，降级为确认不落值
+    return null;
   }
 
   close(): Promise<void> {
@@ -278,6 +318,9 @@ export class FieldGateway {
   private readonly clients = new Map<string, FieldClientLike>();
   private readonly clientSignatures = new Map<string, string>();
   private readonly jobs = new Map<string, JobState>();
+  /** 每台设备上一次的报警字，用于按位异或求变化位 */
+  private readonly alarmWords = new Map<string, number>();
+  private readonly onAlarmChange: (device: Device, change: AlarmBitChange) => void;
   private readonly stopIntents = new Map<string, StopIntent>();
   private readonly activeDevices = new Map<string, Promise<void>>();
   private timer: ReturnType<typeof setInterval> | null = null;
@@ -303,6 +346,7 @@ export class FieldGateway {
     this.onError = options.onError ?? ((device, command, error) => console.warn(`[field-gateway] ${device.deviceNo} 指令 ${command.id} 失败：${error.message}`));
     this.now = options.now ?? Date.now;
     this.publishCommand = options.publishCommand;
+    this.onAlarmChange = options.onAlarmChange ?? ((device, change) => console.warn(`[field-gateway] ${device.deviceNo} 报警位 ${change.bit} ${change.active ? "触发" : "解除"}`));
   }
 
   start(): void {
@@ -344,6 +388,8 @@ export class FieldGateway {
             faultPoint: selected.faultInput,
             faultLabel: hex(selected.faultInput),
             meter: selected.meter ? { ...selected.meter, dataType: "UINT32", point: selected.meter.register } : null,
+            alarmWord: binding.alarmWord ? { point: binding.alarmWord.point, bits: binding.alarmWord.bits } : null,
+            timePoint: binding.timePoint !== undefined ? binding.timePoint : null,
           },
         };
       }
@@ -361,6 +407,8 @@ export class FieldGateway {
           faultPoint: selected.faultInput,
           faultLabel: hex(selected.faultInput),
           meter: selected.meter ? { ...selected.meter, dataType: "UINT32", point: selected.meter.register } : null,
+          alarmWord: binding.alarmWord ? { point: binding.alarmWord.point, bits: binding.alarmWord.bits } : null,
+          timePoint: binding.timePoint !== undefined ? binding.timePoint : null,
         },
       };
     }
@@ -389,6 +437,8 @@ export class FieldGateway {
         faultPoint: config.faultPoint,
         faultLabel: String(config.faultPoint),
         meter: meter ? { ...meter, point: config.meterPoint! } : null,
+        alarmWord: null,
+        timePoint: null,
       },
     };
   }
@@ -441,6 +491,13 @@ export class FieldGateway {
   }
 
   private async execute(device: Device, client: FieldClientLike, profile: FieldProfile, command: FieldCommand, pending: FieldCommand[]): Promise<void> {
+    // 报警字观测：连上设备就读一次报警字，按位异或出变化位上报（不替代单故障位收口，是叠加信号）
+    await this.observeAlarms(device, client, profile);
+    // 校时：把当前时间写入设备校时点位（若配置），无点位则直接确认，放主流程最前、不占作业包络
+    if (command.type === "SYNC_TIME") {
+      await this.executeSyncTime(device, client, profile, command);
+      return;
+    }
     if (command.type === "PAUSE" || command.type === "RESUME") {
       await this.executeLinkedControl(device, client, profile, command, pending);
       return;
@@ -807,6 +864,35 @@ export class FieldGateway {
 
   private async isFaulted(client: FieldClientLike, profile: FieldProfile): Promise<boolean> {
     return client.readBoolean(profile.faultPoint);
+  }
+
+  /** 读报警字并与上次值异或，逐位上报变化（0→1 告警、1→0 解除）；未配置报警字则跳过 */
+  private async observeAlarms(device: Device, client: FieldClientLike, profile: FieldProfile): Promise<void> {
+    if (!profile.alarmWord) return;
+    let current: number;
+    try {
+      current = await client.readAlarmWord(profile.alarmWord.point, profile.alarmWord.bits);
+    } catch {
+      // 读报警字失败不阻断作业指令，交给单故障位与超时收口兜底
+      return;
+    }
+    const previous = this.alarmWords.get(device.id);
+    const changes = diffAlarmWord(previous, current, profile.alarmWord.bits);
+    this.alarmWords.set(device.id, current);
+    for (const change of changes) this.onAlarmChange(device, change);
+  }
+
+  /** 校时：写入当前秒级时间到设备校时点位；无点位时只确认不落值，快速应答不阻塞主流程 */
+  private async executeSyncTime(device: Device, client: FieldClientLike, profile: FieldProfile, command: FieldCommand): Promise<void> {
+    const epochSec = Math.floor(this.now() / 1000);
+    const written = profile.timePoint !== null ? await client.writeTime(profile.timePoint, epochSec) : null;
+    await this.channel.receipt(
+      command.id,
+      command.deviceId,
+      "DONE",
+      written === null ? "设备未配置校时点位，已确认校时请求" : `已将设备时间校准为 ${new Date(epochSec * 1000).toISOString()}`,
+      { syncedAt: epochSec, written: written !== null },
+    );
   }
 
   /** 表计读数换算成业务量；没有基线就不报作业量，免得把出厂累计值当成这一轮的用量 */

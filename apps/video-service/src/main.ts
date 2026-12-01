@@ -10,6 +10,7 @@ import type { PtzRepository } from "./ptz.repository.js";
 import { InMemoryRecordingArchiveRepository, SqlRecordingArchiveRepository } from "./recording-archive.repository.js";
 import type { RecordingArchiveRepository } from "./recording-archive.repository.js";
 import { UnconfiguredPtzChannel, WebhookPtzChannel } from "./ptz-channel.js";
+import { OnvifPtzChannel } from "./onvif-ptz-channel.js";
 import { AiForwardRelay } from "./ai-relay.js";
 
 function positiveIntEnv(name: string, fallback: number): number {
@@ -29,7 +30,13 @@ async function bootstrap(): Promise<void> {
   // 摄像机台账：SQL 模式读库，内存模式注入演示摄像机（与迁移 070 的种子同口径）
   const cameras: CameraRepository = client ? new SqlCameraRepository(client) : new InMemoryCameraRepository(demoCameras(tenantId));
   const ptzUrl = (process.env.PTZ_WEBHOOK_URL ?? "").trim();
-  const channel = ptzUrl ? new WebhookPtzChannel(ptzUrl) : new UnconfiguredPtzChannel();
+  // 云台通道优先级：ONVIF 直连（球机原生支持）> 厂商网关注入（webhook）> 未配置（留存不假装成功）
+  const onvifTemplate = (process.env.PTZ_ONVIF_ENDPOINT ?? "").trim();
+  const channel = onvifTemplate
+    ? new OnvifPtzChannel((command) => onvifTemplate.replace("{cameraId}", encodeURIComponent(command.cameraId)))
+    : ptzUrl
+      ? new WebhookPtzChannel(ptzUrl)
+      : new UnconfiguredPtzChannel();
   const server = createVideoHttpServer({ aiEvents, ptz, archives, cameras, channel });
   const relay = new AiForwardRelay(aiEvents, {
     baseUrl: process.env.TELEMETRY_BASE_URL ?? "http://127.0.0.1:3004",

@@ -322,6 +322,7 @@ const COMMAND_TYPE_LABELS: Record<CommandTimeoutPayload["commandType"], string> 
   POWER_OFF: "断电",
   TOOL_SWITCH: "切换机具",
   TILLAGE: "耕整地",
+  SYNC_TIME: "校时",
 };
 
 /**

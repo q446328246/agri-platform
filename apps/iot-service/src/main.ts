@@ -6,11 +6,11 @@ import { createIotHttpServer } from './http.js';
 import { createMqttBroker } from './mqtt-broker.js';
 import { createMqttCommandRelay } from './command-relay.js';
 import { FieldGateway } from './field-gateway.js';
-import { DEFAULT_TENANT, InMemoryDeviceRepository, SqlDeviceRepository, demoDevices } from './device.repository.js';
+import { DEFAULT_TENANT, InMemoryDeviceRepository, SqlDeviceRepository, demoDevices, DEFAULT_OFFLINE_THRESHOLDS_MS, BATTERY_POWERED_TYPES } from './device.repository.js';
 import { InMemoryMqttDeliveryRepository, SqlMqttDeliveryRepository } from './mqtt-delivery.repository.js';
 import { createMqttConfigCipher } from './mqtt-config.js';
 import { mqttProvisionerFromEnv } from './emqx-device-provisioner.js';
-import type { DeviceRepository } from './device.repository.js';
+import type { DeviceRepository, DeviceType } from './device.repository.js';
 
 /**
  * 设备台账服务启动。
@@ -71,6 +71,19 @@ async function bootstrap(): Promise<void> {
         rejectUnauthorized: process.env.MQTT_REJECT_UNAUTHORIZED === undefined ? undefined : process.env.MQTT_REJECT_UNAUTHORIZED !== 'false',
         deliveries: mqttDeliveries,
         resolveDeviceId: async (deviceNo) => (await devices.findByDeviceNo(process.env.TENANT_ID?.trim() || DEFAULT_TENANT, deviceNo))?.id ?? null,
+        // 上报即在线：MQTT 遥测/回执入站点亮设备，presence 遗嘱/上线消息切换上下线
+        onDeviceActivity: async (deviceNo) => {
+          const tenantId = process.env.TENANT_ID?.trim() || DEFAULT_TENANT;
+          const device = await devices.findByDeviceNo(tenantId, deviceNo);
+          if (device) await devices.markActive(tenantId, device.id, new Date().toISOString());
+        },
+        onDevicePresence: async (deviceNo, status) => {
+          const tenantId = process.env.TENANT_ID?.trim() || DEFAULT_TENANT;
+          const device = await devices.findByDeviceNo(tenantId, deviceNo);
+          if (!device) return;
+          if (status === "ONLINE") await devices.markActive(tenantId, device.id, new Date().toISOString());
+          else await devices.recordHeartbeat(tenantId, device.id, "OFFLINE", new Date().toISOString());
+        },
       })
     : undefined;
   if (mqttBroker) {
@@ -104,7 +117,31 @@ async function bootstrap(): Promise<void> {
     console.log(`iot-service 现场协议网关已启动 -> ${process.env.CONTROL_SERVICE_URL ?? 'http://127.0.0.1:3008'}`);
   }
 
+  // 离线扫描：周期性把超过各自离线阈值仍为 ONLINE 的设备置 OFFLINE，兜住遗嘱丢失与弱网误判。
+  // 阈值按设备类型分档（电池类放宽），可用 DEVICE_OFFLINE_DEFAULT_MS / DEVICE_OFFLINE_BATTERY_MS 覆盖，
+  // 扫描周期由 DEVICE_OFFLINE_SWEEP_INTERVAL_MS 控制；设为 0 可关闭。
+  const sweepIntervalMs = Number(process.env.DEVICE_OFFLINE_SWEEP_INTERVAL_MS ?? 60_000) || 0;
+  const offlineDefaultMs = Number(process.env.DEVICE_OFFLINE_DEFAULT_MS) || 0;
+  const offlineBatteryMs = Number(process.env.DEVICE_OFFLINE_BATTERY_MS) || 0;
+  const thresholdOf = (type: DeviceType): number => {
+    const base = DEFAULT_OFFLINE_THRESHOLDS_MS[type];
+    if (BATTERY_POWERED_TYPES.includes(type)) return offlineBatteryMs || base;
+    return offlineDefaultMs || base;
+  };
+  let offlineTimer: ReturnType<typeof setInterval> | undefined;
+  if (sweepIntervalMs > 0) {
+    const tenantId = process.env.TENANT_ID?.trim() || DEFAULT_TENANT;
+    offlineTimer = setInterval(() => {
+      void devices.markOfflineStale(tenantId, thresholdOf, Date.now())
+        .then((count) => { if (count > 0) console.log(`iot-service 离线扫描：${count} 台设备置为 OFFLINE`); })
+        .catch((error) => console.warn('iot-service 离线扫描失败', error instanceof Error ? error.message : error));
+    }, sweepIntervalMs);
+    offlineTimer.unref();
+    console.log(`iot-service 离线扫描已启动，周期 ${sweepIntervalMs} 毫秒`);
+  }
+
   const shutdown = async (): Promise<void> => {
+    if (offlineTimer) clearInterval(offlineTimer);
     server.close();
     await gateway?.stop();
     relay?.stop();

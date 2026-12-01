@@ -25,6 +25,10 @@ export interface MqttBrokerOptions {
   retryIntervalMs?: number;
   deliveries?: MqttDeliveryRepository;
   resolveDeviceId?: (deviceNo: string) => Promise<string | null>;
+  /** 设备有上报活动（遥测/回执）时回调，用于把真实设备点亮 ONLINE 并刷新 lastSeenAt */
+  onDeviceActivity?: (deviceNo: string) => void | Promise<void>;
+  /** 设备 presence（遗嘱/LWT 上下线）回调：payload.status 为 ONLINE/OFFLINE，缺省按 OFFLINE 处理 */
+  onDevicePresence?: (deviceNo: string, status: "ONLINE" | "OFFLINE") => void | Promise<void>;
   logger?: MqttBrokerLogger;
   clientFactory?: (url: string, options: mqtt.IClientOptions) => MqttClient;
   fetchImpl?: typeof fetch;
@@ -56,8 +60,12 @@ export function createMqttBroker(options: MqttBrokerOptions = {}): MqttBroker {
   const caPath = options.caPath?.trim() || process.env.MQTT_CA_PATH?.trim() || "";
   const deliveries = options.deliveries ?? new InMemoryMqttDeliveryRepository();
   const resolveDeviceId = options.resolveDeviceId ?? (async (deviceNo: string) => deviceNo);
+  const onDeviceActivity = options.onDeviceActivity;
+  const onDevicePresence = options.onDevicePresence;
   const telemetryTopic = `${topicPrefix}/${tenantId}/+/telemetry`;
   const receiptTopic = `${topicPrefix}/${tenantId}/+/receipt`;
+  // 设备上线/下线走 presence 主题：设备以 LWT 登记「离线」，主动上线时发「在线」
+  const presenceTopic = `${topicPrefix}/${tenantId}/+/presence`;
   const retryIntervalMs = Math.max(500, options.retryIntervalMs ?? 2000);
   const logger = options.logger ?? {
     info: (message) => console.log(`[mqtt-broker] ${message}`),
@@ -86,6 +94,12 @@ export function createMqttBroker(options: MqttBrokerOptions = {}): MqttBroker {
     properties: { sessionExpiryInterval: 86_400 },
     reconnectPeriod: 5000,
     customHandleAcks: (topic, payload, packet, callback) => {
+      // presence 主题（遗嘱/LWT）不进业务转发队列，直接处理上下线
+      if (presenceDevice(topic)) {
+        handlePresence(topic, payload);
+        callback(0, 0);
+        return;
+      }
       void acceptInbound(topic, payload, packet as InboundPacket, callback).catch((error) => {
         logger.warn("MQTT 入站消息入队失败", { topic, error: String(error) });
       });
@@ -102,6 +116,32 @@ export function createMqttBroker(options: MqttBrokerOptions = {}): MqttBroker {
     if (segments[3] !== "telemetry" && segments[3] !== "receipt") return null;
     if (!segments[2] || /[+#]/.test(segments[2])) return null;
     return { deviceNo: segments[2], kind: segments[3] };
+  }
+
+  /** presence 主题：设备以 LWT 报告离线、主动上线时报告在线 */
+  function presenceDevice(topic: string): string | null {
+    const segments = topic.split("/");
+    if (segments.length !== 4 || segments[0] !== topicPrefix || segments[1] !== tenantId) return null;
+    if (segments[3] !== "presence") return null;
+    return segments[2] && !/[+#]/.test(segments[2]) ? segments[2] : null;
+  }
+
+  /** 处理 presence（遗嘱/LWT）消息：在线上报与离线遗嘱都走这里 */
+  function handlePresence(topic: string, payload: Buffer): void {
+    const deviceNo = presenceDevice(topic);
+    if (!deviceNo) return;
+    let status: "ONLINE" | "OFFLINE" = "OFFLINE";
+    try {
+      const value = JSON.parse(payload.toString("utf8")) as Record<string, unknown>;
+      if (value && value.status === "ONLINE") status = "ONLINE";
+    } catch {
+      // 遗嘱常常只是一个短标记（如 "offline"/空），解析失败按离线处理
+    }
+    if (onDevicePresence) {
+      void Promise.resolve(onDevicePresence(deviceNo, status)).catch((error) =>
+        logger.warn("设备 presence 回调失败", { deviceNo, error: String(error) }),
+      );
+    }
   }
 
   function acknowledge(deliveryId: string): void {
@@ -205,6 +245,12 @@ export function createMqttBroker(options: MqttBrokerOptions = {}): MqttBroker {
       callback(0, 0);
       return;
     }
+    // 上报即在线：设备有遥测/回执入站，说明链路活着，点亮 ONLINE 并刷新 lastSeenAt
+    if (onDeviceActivity) {
+      await Promise.resolve(onDeviceActivity(parsedTopic.deviceNo)).catch((error) =>
+        logger.warn("设备在线回调失败", { deviceNo: parsedTopic.deviceNo, error: String(error) }),
+      );
+    }
     const delivery = await deliveries.enqueueInbound({
       direction: "INBOUND",
       tenantId,
@@ -238,6 +284,10 @@ export function createMqttBroker(options: MqttBrokerOptions = {}): MqttBroker {
         client.subscribe(receiptTopic, { qos: 1 }, (error) => {
           if (error) logger.warn("订阅回执 topic 失败", { topic: receiptTopic, error: error.message });
           else logger.info("已订阅回执 topic", { topic: receiptTopic });
+        });
+        client.subscribe(presenceTopic, { qos: 1 }, (error) => {
+          if (error) logger.warn("订阅 presence topic 失败", { topic: presenceTopic, error: error.message });
+          else logger.info("已订阅 presence topic", { topic: presenceTopic });
         });
         void flushInbound().catch((error) => logger.warn("MQTT 入站重试扫描失败", { error: String(error) }));
       });

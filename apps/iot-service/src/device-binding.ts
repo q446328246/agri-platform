@@ -387,6 +387,10 @@ export interface ModbusBinding {
   unitId: number;
   profile: string;
   timeoutMs: number;
+  /** 报警字（可选）：从离散输入起始地址读 N 位打包成 bitmask，网关缓存上次值做按位异或 */
+  alarmWord?: { point: number; bits: number } | undefined;
+  /** 校时点位（可选）：给出保持寄存器起始地址时，SYNC_TIME 指令把当前时间写入该寄存器 */
+  timePoint?: number | undefined;
 }
 
 /**
@@ -420,7 +424,26 @@ export function parseModbusBinding(raw: unknown, deviceType?: DeviceType): Modbu
     throw new Error(`剖面 ${profile} 适用于 ${resolved.applicableTypes.join("/")}，与设备类型 ${deviceType} 不匹配`);
   }
 
-  return { host, port, unitId, profile, timeoutMs };
+  // 报警字与校时点位是可选扩展：给了就校验形状，不给保持既有单故障位行为
+  const alarmWord = parseAlarmWord(value.alarmWord);
+  const timePoint = value.timePoint === undefined || value.timePoint === null ? undefined : Number(value.timePoint);
+  if (timePoint !== undefined && (!Number.isInteger(timePoint) || timePoint < 0 || timePoint > 65535)) {
+    throw new Error("校时点位（timePoint）需为 0~65535 的寄存器地址");
+  }
+
+  return { host, port, unitId, profile, timeoutMs, ...(alarmWord ? { alarmWord } : {}), ...(timePoint !== undefined ? { timePoint } : {}) };
+}
+
+/** 解析可选报警字配置：{ point, bits }，bits 缺省 8 位、上限 32 */
+function parseAlarmWord(raw: unknown): { point: number; bits: number } | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (typeof raw !== "object" || Array.isArray(raw)) throw new Error("报警字（alarmWord）需为 { point, bits } 对象");
+  const value = raw as Record<string, unknown>;
+  const point = Number(value.point);
+  if (!Number.isInteger(point) || point < 0 || point > 65535) throw new Error("报警字起始地址（alarmWord.point）需为 0~65535 的整数");
+  const bits = value.bits === undefined || value.bits === null ? 8 : Number(value.bits);
+  if (!Number.isInteger(bits) || bits < 1 || bits > 32) throw new Error("报警字位数（alarmWord.bits）需为 1~32 的整数");
+  return { point, bits };
 }
 
 /** 把绑定按协议收成待落库的形状；回调式接入恒为空 */

@@ -42,6 +42,27 @@ export const DEVICE_STATUSES = ["ONLINE", "OFFLINE"] as const;
 
 export type DeviceStatus = (typeof DEVICE_STATUSES)[number];
 
+/**
+ * 按设备类型的离线阈值（毫秒）。控制类与高频上报设备阈值短，电池供电的低频
+ * 传感器（虫情灯、遥感节点）放宽到 180 分钟，避免弱网/低电量误判离线。
+ * 可用 `DEVICE_OFFLINE_DEFAULT_MS` 统一覆盖，再用 `DEVICE_OFFLINE_BATTERY_MS` 覆盖电池类。
+ */
+export const BATTERY_POWERED_TYPES: readonly DeviceType[] = ["INSECT_LAMP", "REMOTE_SENSE"];
+
+export const DEFAULT_OFFLINE_THRESHOLDS_MS: Record<DeviceType, number> = {
+  PLC: 60_000,
+  WEATHER_STATION: 300_000,
+  SOIL_SENSOR: 300_000,
+  INTEGRATED_STATION: 300_000,
+  REMOTE_SENSE: 180 * 60_000,
+  INSECT_LAMP: 180 * 60_000,
+  FERTILIZER_VALVE: 60_000,
+  IRRIGATION_VALVE: 60_000,
+  IRRIGATION_PUMP: 60_000,
+  AGRICULTURAL_DRONE: 120_000,
+  AUTO_TRACTOR: 120_000,
+};
+
 export interface Device {
   id: string;
   /** 台账归属租户（迁移 035），设备编号只在本租户内唯一 */
@@ -65,6 +86,8 @@ export interface Device {
   plc?: PlcDeviceConfig | undefined;
   /** 最后一次上报时间；新登记但尚未上报的设备为 null，不拿当前时刻冒充 */
   lastSeenAt: string | null;
+  /** 当前固件版本（OTA）；从未上报/未登记为 undefined，不臆造版本号 */
+  firmwareVersion?: string | undefined;
   createdAt: string;
   updatedAt: string;
 }
@@ -109,6 +132,8 @@ export interface UpdateDeviceInput {
   mqtt?: MqttDeviceConfig | null;
   /** PLC 连接配置；传 null 表示切换协议时清空 */
   plc?: PlcDeviceConfig | null;
+  /** 固件版本（OTA 目标/回填）；省略表示不改 */
+  firmwareVersion?: string;
 }
 
 /** 台账筛选条件，全部为精确或子串匹配，缺省不过滤 */
@@ -136,6 +161,10 @@ export interface DeviceRepository {
   update(tenantId: string, id: string, input: UpdateDeviceInput): Promise<Device | null>;
   /** 模拟设备心跳：上线同时记录真实上报时间，下线只改状态 */
   recordHeartbeat(tenantId: string, id: string, status: DeviceStatus, at: string): Promise<boolean>;
+  /** 上报驱动在线：真实设备经 MQTT/HTTP 上报时点亮 ONLINE 并刷新 lastSeenAt，不经心跳端点的专用限制 */
+  markActive(tenantId: string, id: string, at: string): Promise<boolean>;
+  /** 离线扫描：把超过各自离线阈值仍为 ONLINE 的设备置 OFFLINE，返回被置离线的条数 */
+  markOfflineStale(tenantId: string, thresholds: (type: DeviceType) => number, now: number): Promise<number>;
 }
 
 function matchesFilter(device: Device, filter: DeviceFilter | undefined): boolean {
@@ -298,6 +327,28 @@ export class InMemoryDeviceRepository implements DeviceRepository {
     };
     return true;
   }
+
+  async markActive(tenantId: string, id: string, at: string): Promise<boolean> {
+    const index = this.devices.findIndex((device) => device.tenantId === tenantId && device.id === id);
+    if (index < 0) return false;
+    const current = this.devices[index]!;
+    // 上报即在线：点亮 ONLINE 并刷新 lastSeenAt；此前已离线则一并翻回在线
+    this.devices[index] = { ...current, status: "ONLINE", lastSeenAt: at, updatedAt: at };
+    return true;
+  }
+
+  async markOfflineStale(tenantId: string, thresholds: (type: DeviceType) => number, now: number): Promise<number> {
+    let changed = 0;
+    for (const device of this.devices) {
+      if (device.tenantId !== tenantId || device.status !== "ONLINE") continue;
+      const last = device.lastSeenAt ?? device.createdAt;
+      if (now - Date.parse(last) <= thresholds(device.type)) continue;
+      device.status = "OFFLINE";
+      device.updatedAt = new Date(now).toISOString();
+      changed += 1;
+    }
+    return changed;
+  }
 }
 
 /**
@@ -323,10 +374,11 @@ function mergeDevice(current: Device, input: UpdateDeviceInput, updatedAt: strin
   else if (input.mqtt !== undefined) merged.mqtt = structuredClone(input.mqtt);
   if (input.plc === null) delete merged.plc;
   else if (input.plc !== undefined) merged.plc = structuredClone(input.plc);
+  if (input.firmwareVersion !== undefined) merged.firmwareVersion = input.firmwareVersion;
   return merged;
 }
 
-const DEVICE_COLUMNS = "id, tenant_id, device_no, name, type, status, plot_code, protocol, driver_id, binding_json, mqtt_config_json, plc_config_json, last_seen_at, created_at, updated_at";
+const DEVICE_COLUMNS = "id, tenant_id, device_no, name, type, status, plot_code, protocol, driver_id, binding_json, mqtt_config_json, plc_config_json, last_seen_at, firmware_version, created_at, updated_at";
 
 /** JSONB 列在不同驱动下可能是对象也可能是文本，两种都收成绑定对象；空值返回 undefined 而不是 null */
 function toBinding(row: Record<string, unknown>): ModbusBinding | undefined {
@@ -375,6 +427,7 @@ export class SqlDeviceRepository implements DeviceRepository {
       ...(mqtt ? { mqtt } : {}),
       ...(plc ? { plc } : {}),
       lastSeenAt: row.last_seen_at === null || row.last_seen_at === undefined ? null : toIsoTimestamp(row.last_seen_at),
+      ...(row.firmware_version === null || row.firmware_version === undefined || row.firmware_version === "" ? {} : { firmwareVersion: String(row.firmware_version) }),
       createdAt: toIsoTimestamp(row.created_at),
       updatedAt: toIsoTimestamp(row.updated_at),
     };
@@ -456,8 +509,8 @@ export class SqlDeviceRepository implements DeviceRepository {
       updatedAt: timestamp,
     };
     await this.client.$executeRawUnsafe(
-      `INSERT INTO devices (id, tenant_id, device_no, name, type, status, plot_code, protocol, driver_id, binding_json, mqtt_config_json, plc_config_json, last_seen_at, created_at, updated_at)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb, $11::jsonb, $12::jsonb, NULL, $13::timestamptz, $14::timestamptz)`,
+      `INSERT INTO devices (id, tenant_id, device_no, name, type, status, plot_code, protocol, driver_id, binding_json, mqtt_config_json, plc_config_json, last_seen_at, firmware_version, created_at, updated_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb, $11::jsonb, $12::jsonb, NULL, $13, $14::timestamptz, $15::timestamptz)`,
       device.id,
       device.tenantId,
       device.deviceNo,
@@ -470,6 +523,7 @@ export class SqlDeviceRepository implements DeviceRepository {
       device.binding ? JSON.stringify(device.binding) : null,
       device.mqtt ? JSON.stringify(device.mqtt) : null,
       device.plc ? JSON.stringify(device.plc) : null,
+      device.firmwareVersion ?? null,
       device.createdAt,
       device.updatedAt,
     );
@@ -481,8 +535,8 @@ export class SqlDeviceRepository implements DeviceRepository {
     if (!current) return null;
     const next = mergeDevice(current, input, new Date().toISOString());
     const rows = await this.client.$queryRawUnsafe<Record<string, unknown>[]>(
-      `UPDATE devices SET name = $1, type = $2, status = $3, plot_code = $4, protocol = $5, driver_id = $6, binding_json = $7::jsonb, mqtt_config_json = $8::jsonb, plc_config_json = $9::jsonb, updated_at = $10::timestamptz
-       WHERE tenant_id = $11 AND id = $12
+      `UPDATE devices SET name = $1, type = $2, status = $3, plot_code = $4, protocol = $5, driver_id = $6, binding_json = $7::jsonb, mqtt_config_json = $8::jsonb, plc_config_json = $9::jsonb, firmware_version = $10, updated_at = $11::timestamptz
+       WHERE tenant_id = $12 AND id = $13
        RETURNING ${DEVICE_COLUMNS}`,
       next.name,
       next.type,
@@ -493,6 +547,7 @@ export class SqlDeviceRepository implements DeviceRepository {
       next.binding ? JSON.stringify(next.binding) : null,
       next.mqtt ? JSON.stringify(next.mqtt) : null,
       next.plc ? JSON.stringify(next.plc) : null,
+      next.firmwareVersion ?? null,
       next.updatedAt,
       tenantId,
       id,
@@ -513,5 +568,40 @@ export class SqlDeviceRepository implements DeviceRepository {
       id,
     );
     return rows.length > 0;
+  }
+
+  async markActive(tenantId: string, id: string, at: string): Promise<boolean> {
+    const rows = await this.client.$queryRawUnsafe<Record<string, unknown>[]>(
+      `UPDATE devices
+          SET status = 'ONLINE', last_seen_at = $1::timestamptz, updated_at = $1::timestamptz
+        WHERE tenant_id = $2 AND id = $3
+        RETURNING id`,
+      at,
+      tenantId,
+      id,
+    );
+    return rows.length > 0;
+  }
+
+  async markOfflineStale(tenantId: string, thresholds: (type: DeviceType) => number, now: number): Promise<number> {
+    // 阈值按类型在 JS 侧解析，先取在册 ONLINE 设备的判定列，再把超时者批量置离线
+    const rows = await this.client.$queryRawUnsafe<Record<string, unknown>[]>(
+      `SELECT id, type, last_seen_at, created_at FROM devices
+        WHERE tenant_id = $1 AND status = 'ONLINE'`,
+      tenantId,
+    );
+    const stale = rows.filter((row) => {
+      const last = row.last_seen_at ?? row.created_at;
+      if (!last) return true;
+      return now - Date.parse(String(last)) > thresholds(String(row.type) as DeviceType);
+    }).map((row) => String(row.id));
+    if (stale.length === 0) return 0;
+    await this.client.$executeRawUnsafe(
+      `UPDATE devices SET status = 'OFFLINE', updated_at = $1::timestamptz WHERE tenant_id = $2 AND id = ANY($3::text[])`,
+      new Date(now).toISOString(),
+      tenantId,
+      stale,
+    );
+    return stale.length;
   }
 }
