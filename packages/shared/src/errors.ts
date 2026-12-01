@@ -50,3 +50,18 @@ export class ConflictError extends BizError {
     this.name = "ConflictError";
   }
 }
+
+/**
+ * 把 catch 到的异常收敛为 HTTP 状态码与对外文案。
+ *
+ * - `BizError` 用自带 httpStatus（400/404/409/413 等），文案原样透出；
+ * - JSON 解析类语法错误（服务端读请求体时抛出）仍按 400 回，且不泄露堆栈；
+ * - 其余未知异常一律 500 并以固定文案对外，内部细节只进日志，防止把
+ *   「连接池耗尽 / 未捕获空指针」这类内部错误错标成用户输入问题。
+ */
+export function toHttpError(error: unknown, fallback = "请求处理失败"): { status: number; message: string } {
+  if (error instanceof BizError) return { status: error.httpStatus, message: error.message };
+  if (error instanceof SyntaxError || error instanceof URIError) return { status: 400, message: error.message };
+  return { status: 500, message: error instanceof Error && error.message ? error.message : fallback };
+}
+

@@ -4,15 +4,18 @@ import {
   assertDefined,
   BizError,
   chunk,
+  ConflictError,
   dayRange,
   DEFAULT_TIME_ZONE,
   hectareToMu,
   keywordHits,
   likePattern,
   muToSquareMeter,
+  NotFoundError,
   omitUndefined,
   snowflakeId,
   squareMeterToMu,
+  toHttpError,
   toIsoTimestamp,
   toPageResult,
   ulid,
@@ -81,6 +84,17 @@ describe("共享工具", () => {
     expect(error.code).toBe("SYS-400-001");
     expect(error.httpStatus).toBe(400);
     expect(error.details?.[0]?.field).toBe("areaMu");
+  });
+
+  it("toHttpError 按异常类型定级：BizError 用自带状态、解析错误 400、其余 500", () => {
+    expect(toHttpError(new ConflictError("状态冲突"))).toEqual({ status: 409, message: "状态冲突" });
+    expect(toHttpError(new NotFoundError("不存在"))).toEqual({ status: 404, message: "不存在" });
+    expect(toHttpError(new ValidationError("参数非法"))).toEqual({ status: 400, message: "参数非法" });
+    // 请求体 JSON 解析失败属客户端问题，仍回 400
+    expect(toHttpError(new SyntaxError("Unexpected token")).status).toBe(400);
+    // 未捕获的内部错误不得错标为用户输入问题
+    expect(toHttpError(new Error("连接池耗尽"))).toEqual({ status: 500, message: "连接池耗尽" });
+    expect(toHttpError("裸字符串失败", "请求处理失败")).toEqual({ status: 500, message: "请求处理失败" });
   });
 
   it("关键词检索是双模仓储的唯一口径：ILIKE 转义通配符、内存按字面量逐字段命中", () => {

@@ -3,7 +3,7 @@ import type { IncomingMessage, Server, ServerResponse } from "node:http";
 import { randomUUID } from "node:crypto";
 import type { ApiResponse, PageResult } from "@agri/contracts";
 import type { Tx } from "@agri/db";
-import { authorizeRequest } from "@agri/shared";
+import { authorizeRequest, toHttpError, ValidationError } from "@agri/shared";
 
 import { InMemoryTractorJobRepository, TRACTOR_OPERATION_TYPES, TRACTOR_JOB_STATUSES } from "./job.repository.js";
 import type { TractorJob, TractorJobRepository, TractorJobStage, TractorOperationType, TractorStageKind } from "./job.repository.js";
@@ -65,7 +65,7 @@ async function json(req: IncomingMessage): Promise<Record<string, unknown>> {
   const chunks: Buffer[] = [];
   for await (const chunk of req) chunks.push(Buffer.from(chunk));
   const value: unknown = chunks.length ? JSON.parse(Buffer.concat(chunks).toString("utf8")) : {};
-  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("请求体必须是 JSON 对象");
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new ValidationError("请求体必须是 JSON 对象");
   return value as Record<string, unknown>;
 }
 
@@ -87,16 +87,16 @@ function text(value: unknown): string {
 function parseTrajectoryPath(raw: unknown): TrajectoryPoint[] | undefined {
   if (raw === undefined) return undefined;
   const coordinates = Array.isArray(raw) ? raw : (raw && typeof raw === "object" && Array.isArray((raw as Record<string, unknown>).path) ? (raw as Record<string, unknown>).path : undefined);
-  if (!Array.isArray(coordinates)) throw new Error("trajectory 需为 [经度, 纬度] 数组或含 path 的对象");
+  if (!Array.isArray(coordinates)) throw new ValidationError("trajectory 需为 [经度, 纬度] 数组或含 path 的对象");
   const points: TrajectoryPoint[] = [];
   for (const item of coordinates) {
-    if (!Array.isArray(item) || item.length < 2 || typeof item[0] !== "number" || typeof item[1] !== "number") throw new Error("trajectory.path 每个点需包含数值型经度和纬度");
+    if (!Array.isArray(item) || item.length < 2 || typeof item[0] !== "number" || typeof item[1] !== "number") throw new ValidationError("trajectory.path 每个点需包含数值型经度和纬度");
     const lng = item[0];
     const lat = item[1];
-    if (!Number.isFinite(lng) || !Number.isFinite(lat)) throw new Error("trajectory.path 经纬度必须为有限数值");
+    if (!Number.isFinite(lng) || !Number.isFinite(lat)) throw new ValidationError("trajectory.path 经纬度必须为有限数值");
     points.push([lng, lat]);
   }
-  if (points.length < 2) throw new Error("trajectory.path 至少需要 2 个轨迹点");
+  if (points.length < 2) throw new ValidationError("trajectory.path 至少需要 2 个轨迹点");
   return points;
 }
 
@@ -105,7 +105,7 @@ function readImplementWidth(raw: unknown): number | undefined {
   if (raw === undefined || raw === null || raw === "") return undefined;
   const parsed = Number(raw);
   if (!Number.isFinite(parsed) || parsed <= 0 || parsed > 50) {
-    throw new Error("implementWidthM（农具幅宽，米）需在 0~50 之间");
+    throw new ValidationError("implementWidthM（农具幅宽，米）需在 0~50 之间");
   }
   return parsed;
 }
@@ -306,8 +306,15 @@ export function createTractorHttpServer(dependencies?: Partial<TractorHttpDepend
 
       send(res, 404, null, traceId, "接口不存在");
     } catch (error) {
-      const detail = process.env.NODE_ENV === "production" ? "请求处理失败" : (error instanceof Error ? error.message : "请求处理失败");
-      send(res, error instanceof TractorCommandError ? error.status : 400, null, traceId, detail);
+      // TractorCommandError 自带语义状态码（如 409），其余异常按统一口径定级：
+      // 校验类 400、内部错误 500，避免把内部故障错标成用户输入问题。
+      if (error instanceof TractorCommandError) {
+        send(res, error.status, null, traceId, error.message);
+        return;
+      }
+      const { status, message } = toHttpError(error);
+      const detail = process.env.NODE_ENV === "production" && status >= 500 ? "请求处理失败" : message;
+      send(res, status, null, traceId, detail);
     }
   });
 }

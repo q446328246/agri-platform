@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { polygonAreaMu } from "@agri/shared";
+import { polygonAreaMu, ValidationError } from "@agri/shared";
 import type { GeoLineString, GeoPolygon } from "@agri/contracts";
 
 /**
@@ -82,7 +82,7 @@ export interface CoveragePlan {
 }
 
 /** 覆盖规划的前置条件错误，HTTP 层按 400 返回 */
-export class CoverageError extends Error {}
+export class CoverageError extends ValidationError {}
 
 const DEFAULT_SPEED_KMH = 6;
 const DEFAULT_TURN_SPEED_KMH = 8;

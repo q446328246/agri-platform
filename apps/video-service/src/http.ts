@@ -2,7 +2,7 @@ import { createServer } from "node:http";
 import type { IncomingMessage, Server, ServerResponse } from "node:http";
 import { randomUUID } from "node:crypto";
 import type { ApiResponse, AiEventTypeValue, PageResult } from "@agri/contracts";
-import { authorizeRequest, constantTimeEquals } from "@agri/shared";
+import { authorizeRequest, constantTimeEquals, toHttpError, ValidationError } from "@agri/shared";
 import { AI_EVENT_TYPES, forwardAiDetection, parseAiDetection } from "./ai-event.js";
 import type { AiDetection, ForwardResult } from "./ai-event.js";
 import { InMemoryAiEventRepository, toDetection } from "./ai-event.repository.js";
@@ -38,7 +38,7 @@ function cameraQuery(query: URLSearchParams): CameraQuery {
   if (param(query, "plotCode") !== "") result.plotCode = param(query, "plotCode");
   const status = param(query, "status");
   if (status !== "") {
-    if (!CAMERA_STATUSES.includes(status as CameraStatus)) throw new Error(`status 需为 ${CAMERA_STATUSES.join("/")}`);
+    if (!CAMERA_STATUSES.includes(status as CameraStatus)) throw new ValidationError(`status 需为 ${CAMERA_STATUSES.join("/")}`);
     result.status = status as CameraStatus;
   }
   return result;
@@ -58,11 +58,11 @@ function filterRecordings(query: URLSearchParams, cameraPlotById: Map<string, st
     return true;
   });
 }
-async function json(req: IncomingMessage): Promise<Record<string, unknown>> { const chunks: Buffer[] = []; let size = 0; for await (const chunk of req) { size += Buffer.byteLength(chunk); if (size > 1_048_576) throw new Error("请求体过大"); chunks.push(Buffer.from(chunk)); } const value: unknown = chunks.length ? JSON.parse(Buffer.concat(chunks).toString("utf8")) : {}; if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("请求体必须是 JSON 对象"); return value as Record<string, unknown>; }
+async function json(req: IncomingMessage): Promise<Record<string, unknown>> { const chunks: Buffer[] = []; let size = 0; for await (const chunk of req) { size += Buffer.byteLength(chunk); if (size > 1_048_576) throw new ValidationError("请求体过大"); chunks.push(Buffer.from(chunk)); } const value: unknown = chunks.length ? JSON.parse(Buffer.concat(chunks).toString("utf8")) : {}; if (!value || typeof value !== "object" || Array.isArray(value)) throw new ValidationError("请求体必须是 JSON 对象"); return value as Record<string, unknown>; }
 function integer(value: string | null, fallback: number, max: number): number {
   if (!value) return fallback;
   const parsed = Number(value);
-  if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > max) throw new Error("分页参数非法");
+  if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > max) throw new ValidationError("分页参数非法");
   return parsed;
 }
 function aiQuery(query: URLSearchParams): AiEventQuery {
@@ -71,10 +71,10 @@ function aiQuery(query: URLSearchParams): AiEventQuery {
   const forwarded = param(query, "forwarded");
   if (forwarded === "true") result.forwarded = true;
   else if (forwarded === "false") result.forwarded = false;
-  else if (forwarded !== "") throw new Error("forwarded 筛选需为 true 或 false");
+  else if (forwarded !== "") throw new ValidationError("forwarded 筛选需为 true 或 false");
   const eventType = param(query, "eventType");
   if (eventType !== "") {
-    if (!AI_EVENT_TYPES.includes(eventType as AiEventTypeValue)) throw new Error(`eventType需为 ${AI_EVENT_TYPES.join("/")}`);
+    if (!AI_EVENT_TYPES.includes(eventType as AiEventTypeValue)) throw new ValidationError(`eventType需为 ${AI_EVENT_TYPES.join("/")}`);
     result.eventType = eventType as AiEventTypeValue;
   }
   return result;
@@ -90,12 +90,12 @@ function archiveQuery(query: URLSearchParams): ArchiveQuery {
   if (param(query, "plotCode") !== "") result.plotCode = param(query, "plotCode");
   const source = param(query, "source");
   if (source !== "") {
-    if (!ARCHIVE_SOURCES.includes(source as ArchiveSource)) throw new Error(`source需为 ${ARCHIVE_SOURCES.join("/")}`);
+    if (!ARCHIVE_SOURCES.includes(source as ArchiveSource)) throw new ValidationError(`source需为 ${ARCHIVE_SOURCES.join("/")}`);
     result.source = source as ArchiveSource;
   }
   const status = param(query, "status");
   if (status !== "") {
-    if (!ARCHIVE_STATUSES.includes(status as ArchiveStatus)) throw new Error(`status需为 ${ARCHIVE_STATUSES.join("/")}`);
+    if (!ARCHIVE_STATUSES.includes(status as ArchiveStatus)) throw new ValidationError(`status需为 ${ARCHIVE_STATUSES.join("/")}`);
     result.status = status as ArchiveStatus;
   }
   if (param(query, "from") !== "") result.from = param(query, "from");
@@ -172,11 +172,11 @@ export function createVideoHttpServer(options: VideoHttpOptions = {}): Server {
     if (!(await cameras.find(tenantId, cameraId))) { send(res, 404, null, traceId, "摄像头不存在"); return; }
     const body = await json(req);
     const action = String(body.action ?? "").trim().toUpperCase();
-    if (!PTZ_ACTIONS.includes(action as PtzAction)) throw new Error("云台动作需为 LEFT/RIGHT/UP/DOWN/ZOOM_IN/ZOOM_OUT/STOP");
+    if (!PTZ_ACTIONS.includes(action as PtzAction)) throw new ValidationError("云台动作需为 LEFT/RIGHT/UP/DOWN/ZOOM_IN/ZOOM_OUT/STOP");
     let speed: number | undefined;
     if (body.speed !== undefined && body.speed !== null && body.speed !== "") {
       const parsed = Number(body.speed);
-      if (!Number.isInteger(parsed) || parsed < 1 || parsed > 10) throw new Error("云台速度需为 1 到 10 的整数");
+      if (!Number.isInteger(parsed) || parsed < 1 || parsed > 10) throw new ValidationError("云台速度需为 1 到 10 的整数");
       speed = parsed;
     }
     const command = await ptz.create({ id: randomUUID(), tenantId, cameraId, action: action as PtzAction, ...(speed !== undefined ? { speed } : {}), status: "QUEUED", message: "", createdAt: new Date().toISOString() });
@@ -229,17 +229,17 @@ export function createVideoHttpServer(options: VideoHttpOptions = {}): Server {
     const camera = await cameras.find(tenantId, cameraId);
     if (!camera) { send(res, 404, null, traceId, "摄像头不存在"); return; }
     const eventAt = String(body.eventAt ?? "").trim();
-    if (!eventAt || Number.isNaN(Date.parse(eventAt))) throw new Error("事件时刻 eventAt 需为可解析的时间字符串");
+    if (!eventAt || Number.isNaN(Date.parse(eventAt))) throw new ValidationError("事件时刻 eventAt 需为可解析的时间字符串");
     const windowOf = (value: unknown, fallback: number, label: string): number => {
       if (value === undefined || value === null || value === "") return fallback;
       const parsed = Number(value);
-      if (!Number.isInteger(parsed) || parsed < 0 || parsed > 600) throw new Error(`${label}需为 0 到 600 的整数秒`);
+      if (!Number.isInteger(parsed) || parsed < 0 || parsed > 600) throw new ValidationError(`${label}需为 0 到 600 的整数秒`);
       return parsed;
     };
     const preSeconds = windowOf(body.preSeconds, 30, "前置窗口 preSeconds");
     const postSeconds = windowOf(body.postSeconds, 60, "后置窗口 postSeconds");
     const note = String(body.note ?? "").trim();
-    if (note.length > 500) throw new Error("备注不能超过 500 字");
+    if (note.length > 500) throw new ValidationError("备注不能超过 500 字");
     const window = archiveWindow(eventAt, preSeconds, postSeconds);
     const archive = await archives.create({ id: randomUUID(), tenantId, cameraId, plotCode: camera.plotCode ?? "", source: "MANUAL", eventId: "", eventType: "", eventAt: new Date(eventAt).toISOString(), preSeconds, postSeconds, startedAt: window.startedAt, endedAt: window.endedAt, storageKey: "", playbackUrl: "", status: "PENDING", message: "流媒体服务未接入，片段待生成", note, createdAt: new Date().toISOString() });
     send(res, 201, archive, traceId); return;
@@ -250,10 +250,10 @@ export function createVideoHttpServer(options: VideoHttpOptions = {}): Server {
     if (!constantTimeEquals(req.headers["x-internal-token"]?.toString() ?? "", internalToken())) { send(res, 401, null, traceId, "内部接口凭证无效"); return; }
     const body = await json(req);
     const status = String(body.status ?? "").trim().toUpperCase();
-    if (status !== "ARCHIVED" && status !== "FAILED") throw new Error("回填状态需为 ARCHIVED/FAILED");
+    if (status !== "ARCHIVED" && status !== "FAILED") throw new ValidationError("回填状态需为 ARCHIVED/FAILED");
     const storageKey = String(body.storageKey ?? "").trim();
     const playbackUrl = String(body.playbackUrl ?? "").trim();
-    if (status === "ARCHIVED" && storageKey === "" && playbackUrl === "") throw new Error("留档成功需回填存储键或回放地址");
+    if (status === "ARCHIVED" && storageKey === "" && playbackUrl === "") throw new ValidationError("留档成功需回填存储键或回放地址");
     const archive = await archives.find(tenantId, decodeURIComponent(archiveSettleMatch[1]!));
     if (!archive) { send(res, 404, null, traceId, "留档记录不存在"); return; }
     const updated = await archives.settle(tenantId, archive.id, { status: status as ArchiveStatus, storageKey, playbackUrl, message: String(body.message ?? "").trim() });
@@ -295,4 +295,4 @@ export function createVideoHttpServer(options: VideoHttpOptions = {}): Server {
     send(res, 200, delivered.command, traceId, delivered.message); return;
   }
   send(res, 404, null, traceId, "接口不存在");
-} catch (error) { send(res, 400, null, traceId, error instanceof Error ? error.message : "请求处理失败"); } }); }
+} catch (error) { const { status, message } = toHttpError(error); send(res, status, null, traceId, message); } }); }

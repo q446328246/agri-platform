@@ -9,6 +9,7 @@
 
 import { AiEventType } from "@agri/contracts";
 import type { AiEventTypeValue } from "@agri/contracts";
+import { ValidationError } from "@agri/shared";
 
 /** AI 事件类型白名单，与迁移 048 的 CHECK 同步 */
 export const AI_EVENT_TYPES: AiEventTypeValue[] = Object.values(AiEventType);
@@ -34,15 +35,15 @@ export function parseAiDetection(body: Record<string, unknown>): AiDetection {
   const cameraId = String(body.cameraId ?? "").trim();
   const plotCode = String(body.plotCode ?? "").trim();
   const eventType = String(body.eventType ?? "PEST").trim() as AiEventTypeValue;
-  if (!AI_EVENT_TYPES.includes(eventType)) throw new Error(`eventType需为 ${AI_EVENT_TYPES.join("/")}`);
+  if (!AI_EVENT_TYPES.includes(eventType)) throw new ValidationError(`eventType需为 ${AI_EVENT_TYPES.join("/")}`);
   const pestType = String(body.pestType ?? "").trim();
-  if (cameraId === "") throw new Error("缺少摄像头标识");
+  if (cameraId === "") throw new ValidationError("缺少摄像头标识");
   // pestType 改条件必填：只有虫情链路依赖虫害字典，其余类型允许不报
-  if (eventType === "PEST" && pestType === "") throw new Error("缺少虫害类型");
+  if (eventType === "PEST" && pestType === "") throw new ValidationError("缺少虫害类型");
   const level = Number(body.level);
-  if (level !== 1 && level !== 2 && level !== 3) throw new Error("发生等级需为 1、2 或 3");
+  if (level !== 1 && level !== 2 && level !== 3) throw new ValidationError("发生等级需为 1、2 或 3");
   const confidence = body.confidence === undefined ? 0.9 : Number(body.confidence);
-  if (!(confidence >= 0 && confidence <= 1)) throw new Error("识别置信度需在 0 到 1 之间");
+  if (!(confidence >= 0 && confidence <= 1)) throw new ValidationError("识别置信度需在 0 到 1 之间");
   const detection: AiDetection = {
     cameraId,
     plotCode,

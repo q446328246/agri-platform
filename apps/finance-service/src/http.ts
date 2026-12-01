@@ -2,12 +2,12 @@ import { createServer } from "node:http";
 import type { IncomingMessage, Server, ServerResponse } from "node:http";
 import { randomUUID } from "node:crypto";
 import type { ApiResponse } from "@agri/contracts";
-import { authorizeRequest } from "@agri/shared";
+import { authorizeRequest, toHttpError, ValidationError } from "@agri/shared";
 import { aggregateReport, InMemoryFinanceRepository } from "./repository.js";
 import type { FinanceEntry, FinanceRepository, FinanceSummary } from "./repository.js";
 function send<T>(res: ServerResponse, status: number, data: T | null, traceId: string, message = ""): void { const body: ApiResponse<T> = { code: status >= 400 ? `FINANCE-${status}` : "OK", message, data, traceId, timestamp: Date.now() }; res.writeHead(status, { "content-type": "application/json; charset=utf-8" }); res.end(JSON.stringify(body)); }
 function trace(req: IncomingMessage): string { return req.headers["x-request-id"]?.toString() || randomUUID(); }
-async function json(req: IncomingMessage): Promise<Record<string, unknown>> { const chunks: Buffer[] = []; for await (const chunk of req) chunks.push(Buffer.from(chunk)); const value: unknown = chunks.length ? JSON.parse(Buffer.concat(chunks).toString("utf8")) : {}; if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("请求体必须是 JSON 对象"); return value as Record<string, unknown>; }
+async function json(req: IncomingMessage): Promise<Record<string, unknown>> { const chunks: Buffer[] = []; for await (const chunk of req) chunks.push(Buffer.from(chunk)); const value: unknown = chunks.length ? JSON.parse(Buffer.concat(chunks).toString("utf8")) : {}; if (!value || typeof value !== "object" || Array.isArray(value)) throw new ValidationError("请求体必须是 JSON 对象"); return value as Record<string, unknown>; }
 /** 投入产出筛选：kind/category/season 精确匹配，关键词命中备注/类别/地块，from/to 按登记时间过滤 */
 function filterEntries(rows: FinanceEntry[], search: URLSearchParams): FinanceEntry[] {
   const kind = (search.get("kind") || "").trim();
@@ -37,10 +37,10 @@ function hasExtraFilters(search: URLSearchParams): boolean {
  */
 function toEntry(body: Record<string, unknown>): FinanceEntry {
   const kind = body.kind === "INPUT" || body.kind === "OUTPUT" ? body.kind : undefined;
-  if (!kind) throw new Error("收支类型必须是 INPUT 或 OUTPUT");
+  if (!kind) throw new ValidationError("收支类型必须是 INPUT 或 OUTPUT");
   const raw = body.amount;
   const amount = typeof raw === "number" ? raw : typeof raw === "string" && raw.trim() !== "" ? Number(raw) : Number.NaN;
-  if (!Number.isFinite(amount) || amount < 0) throw new Error("金额必须是不小于 0 的数字");
+  if (!Number.isFinite(amount) || amount < 0) throw new ValidationError("金额必须是不小于 0 的数字");
   return {
     id: randomUUID(),
     plotCode: String(body.plotCode ?? ""),
@@ -77,4 +77,4 @@ export function createFinanceHttpServer(repository: FinanceRepository = new InMe
     return;
   }
   send(res, 404, null, traceId, "接口不存在");
-} catch (error) { send(res, 400, null, traceId, error instanceof Error ? error.message : "请求处理失败"); } }); }
+} catch (error) { const { status, message } = toHttpError(error); send(res, status, null, traceId, message); } }); }

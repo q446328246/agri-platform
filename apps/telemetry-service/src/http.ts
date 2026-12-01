@@ -8,7 +8,7 @@ import type { OutboxStore } from "@agri/mq";
 import { EventTopic } from "@agri/contracts";
 import type { AiDetectedPayload, AiEventTypeValue, PestDetectedPayload, ThresholdBreachedPayload } from "@agri/contracts";
 import type { EventTopicValue } from "@agri/contracts";
-import { authorizeRequest, toIsoTimestamp } from "@agri/shared";
+import { authorizeRequest, toIsoTimestamp, toHttpError, ValidationError } from "@agri/shared";
 
 import { newReadingId } from "./reading.repository.js";
 import { InMemoryAlertRepository, InMemoryReadingRepository } from "./reading.repository.js";
@@ -72,7 +72,7 @@ async function json(req: IncomingMessage): Promise<Record<string, unknown>> {
   const chunks: Buffer[] = [];
   for await (const chunk of req) chunks.push(Buffer.from(chunk));
   const value: unknown = chunks.length ? JSON.parse(Buffer.concat(chunks).toString("utf8")) : {};
-  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("请求体必须是 JSON 对象");
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new ValidationError("请求体必须是 JSON 对象");
   return value as Record<string, unknown>;
 }
 
@@ -781,7 +781,8 @@ export function createTelemetryHttpServer(dependencies?: TelemetryDependencies):
 
       send(res, 404, null, traceId, "接口不存在");
     } catch (error) {
-      send(res, 400, null, traceId, error instanceof Error ? error.message : "请求处理失败");
+      const { status, message } = toHttpError(error);
+      send(res, status, null, traceId, message);
     }
   });
 }

@@ -2,10 +2,10 @@ import { createServer } from "node:http";
 import type { IncomingMessage, Server, ServerResponse } from "node:http";
 import { randomUUID } from "node:crypto";
 import type { ApiResponse } from "@agri/contracts";
-import { authorizeRequest, identityHeaders } from "@agri/shared";
+import { authorizeRequest, identityHeaders, toHttpError, ValidationError } from "@agri/shared";
 import { parseNavigationRequest, planNavigation } from "./navigation.js";
 import type { NavPlan } from "./navigation.js";
-import { CoverageError, parseCoverageRequest, planCoverage } from "./coverage.js";
+import { parseCoverageRequest, planCoverage } from "./coverage.js";
 import type { CoveragePlan } from "./coverage.js";
 import { parseVariableRateRequest, planVariableRate } from "./variable-rate.js";
 import { InMemoryVariableRatePlanRepository } from "./variable-rate.repository.js";
@@ -36,7 +36,7 @@ const demoTasks: Omit<Task, "version">[] = [
   { id: "task-demo-007", tenantId: "tenant-demo", plotCode: "511723-000001-02-00007-0000-0", type: "SPRAYING", name: "西区三号田叶面肥喷施", status: "COMPLETED", scheduledAt: hoursFromNow(-96), scheduledEndAt: hoursFromNow(-93), assigneeName: "李秀芳", createdAt: hoursFromNow(-110), startedAt: hoursFromNow(-96), completedAt: hoursFromNow(-93) },
   { id: "task-demo-008", tenantId: "tenant-demo", plotCode: "511723-000001-01-00002-0000-Z", type: "SEEDING", name: "东区二号田机插秧", status: "CANCELLED", scheduledAt: hoursFromNow(-140), scheduledEndAt: hoursFromNow(-132), assigneeName: "王德明", createdAt: hoursFromNow(-150), cancelledAt: hoursFromNow(-141) },
 ];
-class InputError extends Error {}
+class InputError extends ValidationError {}
 function send<T>(res: ServerResponse, status: number, data: T | null, traceId: string, message = ""): void {
   const body: ApiResponse<T> = { code: status === 409 ? "OPS-409-001" : status >= 400 ? `OPERATION-${status}` : "OK", message, data, traceId, timestamp: Date.now() };
   res.writeHead(status, { "content-type": "application/json; charset=utf-8" }); res.end(JSON.stringify(body));
@@ -222,8 +222,8 @@ export function createOperationHttpServer(options: { tasks?: TaskRepository; var
       if (req.method === "GET" && url.pathname === "/api/v1/operations/variable-rate-plans") { send(res, 200, await variablePlans.list(tenantId), traceId); return; }
       send(res, 404, null, traceId, "接口不存在");
     } catch (error) {
-      const invalid = error instanceof InputError || error instanceof CoverageError || error instanceof SyntaxError || error instanceof URIError;
-      send(res, invalid ? 400 : 500, null, traceId, invalid ? error.message : "任务服务处理失败");
+      const { status, message } = toHttpError(error, "任务服务处理失败");
+      send(res, status, null, traceId, message);
     }
   });
 }

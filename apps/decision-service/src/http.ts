@@ -8,7 +8,7 @@ import type { PrismaClientLike, Tx } from "@agri/db";
 import { OutboxService, InMemoryEventPublisher, InMemoryOutboxStore, publishEvent, setDefaultPublisher } from "@agri/mq";
 import type { EventPublisher, OutboxStore } from "@agri/mq";
 import { snowflakeId } from "@agri/shared";
-import { authorizeRequest, identityHeaders } from "@agri/shared";
+import { authorizeRequest, identityHeaders, toHttpError, ValidationError } from "@agri/shared";
 
 import { InMemoryPrescriptionRepository, SqlPrescriptionRepository } from "./prescription.repository.js";
 import type { CreatePrescriptionInput, PrescriptionQuery, PrescriptionRecord, PrescriptionRepository, PrescriptionStatus } from "./prescription.repository.js";
@@ -77,7 +77,7 @@ async function json(req: IncomingMessage): Promise<Record<string, unknown>> {
   const chunks: Buffer[] = [];
   for await (const chunk of req) chunks.push(Buffer.from(chunk));
   const value: unknown = chunks.length ? JSON.parse(Buffer.concat(chunks).toString("utf8")) : {};
-  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("请求体必须是 JSON 对象");
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new ValidationError("请求体必须是 JSON 对象");
   return value as Record<string, unknown>;
 }
 
@@ -488,7 +488,8 @@ export function createDecisionHttpServer(dependencies?: Partial<DecisionDependen
 
       send(res, 404, null, traceId, "接口不存在");
     } catch (error) {
-      send(res, 400, null, traceId, error instanceof Error ? error.message : "请求处理失败");
+      const { status, message } = toHttpError(error);
+      send(res, status, null, traceId, message);
     }
   });
 }

@@ -6,7 +6,7 @@ import { isDeepStrictEqual } from "node:util";
 import { isJobCommandType, type ApiResponse, type PageResult } from "@agri/contracts";
 import type { PrismaClientLike, Tx } from "@agri/db";
 import type { OutboxService } from "@agri/mq";
-import { authorizeRequest, configuredDeviceCallbackTenant, isDeviceCallbackAuthorized } from "@agri/shared";
+import { authorizeRequest, configuredDeviceCallbackTenant, isDeviceCallbackAuthorized, ValidationError } from "@agri/shared";
 
 import { buildFinishedEvent, DEFAULT_FERTILIZER_DENSITY_KG_PER_L } from "./command-finished.js";
 import { buildIrrigationPlan, executionPlanOf, validateCommandParameters } from "./command-spec.js";
@@ -144,7 +144,7 @@ async function json(req: IncomingMessage): Promise<Record<string, unknown>> {
     chunks.push(buffer);
   }
   const value: unknown = chunks.length ? JSON.parse(Buffer.concat(chunks).toString("utf8")) : {};
-  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("请求体必须是 JSON 对象");
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new ValidationError("请求体必须是 JSON 对象");
   return value as Record<string, unknown>;
 }
 
@@ -155,7 +155,7 @@ function endOfDay(value: string): string {
 
 /** 取必填文本字段；抛错由外层统一回 400 */
 function requiredText(value: unknown, field: string): string {
-  if (typeof value !== "string" || value.trim() === "") throw new Error(`${field} 不能为空`);
+  if (typeof value !== "string" || value.trim() === "") throw new ValidationError(`${field} 不能为空`);
   return value.trim();
 }
 
@@ -166,9 +166,9 @@ function hasExplicitReceiptAt(value: unknown): boolean {
 /** 回执时间：普通回执缺省取服务端当前时间；显式时刻只允许在允许的时钟偏差内 */
 function receiptAt(value: unknown, nowMs: number, clockSkewMs: number): string {
   if (!hasExplicitReceiptAt(value)) return new Date(nowMs).toISOString();
-  if (typeof value !== "string" || !Number.isFinite(Date.parse(value))) throw new Error("at 需为 ISO 时间字符串");
+  if (typeof value !== "string" || !Number.isFinite(Date.parse(value))) throw new ValidationError("at 需为 ISO 时间字符串");
   const atMs = Date.parse(value);
-  if (atMs > nowMs + clockSkewMs) throw new Error(`at 不能晚于服务端当前时间（允许时钟偏差 ${clockSkewMs} 毫秒）`);
+  if (atMs > nowMs + clockSkewMs) throw new ValidationError(`at 不能晚于服务端当前时间（允许时钟偏差 ${clockSkewMs} 毫秒`);
   return new Date(atMs).toISOString();
 }
 
@@ -183,19 +183,19 @@ function assertReceiptOrder(command: ControlCommand, status: ControlCommandStatu
     .sort((left, right) => Date.parse(right) - Date.parse(left))[0];
   const label = status === "DONE" ? "结单" : status === "PAUSED" ? "暂停" : status === "ACKED" ? "接收" : "失败收口";
   if (["ACKED", "PAUSED", "DONE", "FAILED"].includes(status) && previous !== undefined && Date.parse(at) < Date.parse(previous)) {
-    throw new Error(`${label}回执的时刻（${at}）早于上一次状态推进（${previous}）`);
+    throw new ValidationError(`${label}回执的时刻（${at}）早于上一次状态推进（${previous}）`);
   }
 }
 
 function receiptText(value: unknown, field: string): string | undefined {
   if (value === undefined || value === null || value === "") return undefined;
-  if (typeof value !== "string") throw new Error(`${field} 需为文本`);
+  if (typeof value !== "string") throw new ValidationError(`${field} 需为文本`);
   return value.trim();
 }
 
 function receiptResult(value: unknown): Record<string, unknown> | undefined {
   if (value === undefined || value === null) return undefined;
-  if (typeof value !== "object" || Array.isArray(value)) throw new Error("result 需为 JSON 对象");
+  if (typeof value !== "object" || Array.isArray(value)) throw new ValidationError("result 需为 JSON 对象");
   return value as Record<string, unknown>;
 }
 
@@ -584,7 +584,7 @@ export function createControlHttpServer(
         // 报文本身先验完再查状态机：`at` 不合法属于请求体错误，不该因为指令恰好在别的状态被报成 409
         const explicitAt = hasExplicitReceiptAt(body.at);
         const at = receiptAt(body.at, receivedAtMs, receiptClockSkewMs);
-        if (status === "FAILED" && message === undefined) throw new Error("FAILED 回执必须说明失败原因（message）");
+        if (status === "FAILED" && message === undefined) throw new ValidationError("FAILED 回执必须说明失败原因（message）");
         const target = await repository.find(tenantId, requiredText(body.commandId, "commandId"));
         if (!target) { send(res, 404, null, traceId, "指令不存在"); return; }
         const deviceId = callbackTenant ? requiredText(body.deviceId, "deviceId") : receiptText(body.deviceId, "deviceId");

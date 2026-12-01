@@ -3,7 +3,7 @@ import type { IncomingMessage, Server, ServerResponse } from "node:http";
 import { randomUUID } from "node:crypto";
 import type { ApiResponse, MessageLevel } from "@agri/contracts";
 import { isMessageTemplateTopic, MESSAGE_TEMPLATES } from "@agri/contracts";
-import { ulid } from "@agri/shared";
+import { ulid, toHttpError, ValidationError } from "@agri/shared";
 import { authorizeRequest } from "@agri/shared";
 
 import { InMemoryMessageRepository } from "./message.repository.js";
@@ -48,7 +48,7 @@ async function json(req: IncomingMessage): Promise<Record<string, unknown>> {
   const chunks: Buffer[] = [];
   for await (const chunk of req) chunks.push(Buffer.from(chunk));
   const value: unknown = chunks.length ? JSON.parse(Buffer.concat(chunks).toString("utf8")) : {};
-  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("请求体必须是 JSON 对象");
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new ValidationError("请求体必须是 JSON 对象");
   return value as Record<string, unknown>;
 }
 
@@ -258,7 +258,8 @@ export function createMessageHttpServer(dependencies?: MessageDependencies): Ser
 
       send(res, 404, null, traceId, "接口不存在");
     } catch (error) {
-      send(res, 400, null, traceId, error instanceof Error ? error.message : "请求处理失败");
+      const { status, message } = toHttpError(error);
+      send(res, status, null, traceId, message);
     }
   });
 }

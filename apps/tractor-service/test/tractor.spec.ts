@@ -2233,7 +2233,8 @@ describe("拖拉机作业 HTTP 接口（B2）", () => {
     const res = await post(base, "/api/v1/tractor/jobs", {
       plotCode: "P-1", deviceId: "d", operationType: "SEEDING", parameters: { areaMu: 1, durationMin: 1 }, trajectory: { path: [[107, 30], [107.1, 30]] },
     }, { "x-user-id": "u", "x-permissions": "tractor:write" });
-    expect(res.status).toBe(400);
+    // 分步落库失败是内部故障，收敛后应回 500 而非当成用户输入错误
+    expect(res.status).toBe(500);
     expect((await res.json() as { message: string }).message).toContain("分步落库失败");
     const records = await jobs.listJobs({ tenantId: "tenant-demo" });
     expect(records).toHaveLength(1);
@@ -2261,7 +2262,8 @@ describe("拖拉机作业 HTTP 接口（B2）", () => {
     const res = await post(base, "/api/v1/tractor/jobs", {
       plotCode: "P-1", deviceId: "d", operationType: "SEEDING", parameters: { areaMu: 1, durationMin: 1 }, trajectory: { path: [[107, 30], [107.1, 30]] },
     }, { "x-user-id": "u", "x-permissions": "tractor:write" });
-    expect(res.status).toBe(400);
+    // 事务提交失败是内部故障，收敛后应回 500
+    expect(res.status).toBe(500);
     expect(transaction).toHaveBeenCalledOnce();
     expect(createJob.mock.calls.every(([usedTx]) => usedTx === tx)).toBe(true);
     expect(createTrajectory.mock.calls.every(([usedTx]) => usedTx === tx)).toBe(true);

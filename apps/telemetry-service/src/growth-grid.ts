@@ -1,4 +1,5 @@
 import type { GeoPolygon } from "@agri/contracts";
+import { ValidationError } from "@agri/shared";
 
 /**
  * 地块内网格长势分布（A14，开发方案 6.2「按地块生成长势分布图」）。
@@ -52,8 +53,8 @@ export interface GrowthGrid {
   warnings: string[];
 }
 
-/** 前置条件错误，HTTP 层按 400 返回 */
-export class GrowthGridError extends Error {}
+/** 前置条件错误，继承 ValidationError 由 HTTP 层统一按 400 返回 */
+export class GrowthGridError extends ValidationError {}
 
 /** 与 coverage.ts / packages/shared/src/area.ts 逐字相同，面积与距离不能两套口径 */
 const METERS_PER_DEGREE_LAT = 110_540;

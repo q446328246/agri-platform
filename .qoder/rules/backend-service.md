@@ -24,7 +24,7 @@ glob: apps/*-service/**/*.ts
 
 ## 错误处理与参数校验
 
-- 业务异常优先抛 `@agri/shared` 的 `BizError` 体系（`ValidationError` 400 / `NotFoundError` 404 / `ConflictError` 409，自带 httpStatus），由 http.ts 的 try/catch 统一转 HTTP 响应；现状 file/plot 服务已接入，其余多数服务仍是 catch 后统一回 400 + message（operation 用本地 InputError），改造时向 BizError 收敛，不得新增裸 throw 字符串。
+- 业务异常抛 `@agri/shared` 的 `BizError` 体系（`ValidationError` 400 / `NotFoundError` 404 / `ConflictError` 409，自带 httpStatus）；http.ts 的 catch 统一走 `toHttpError(error)`——`BizError` 用自带状态、`SyntaxError`/`URIError`（请求体解析失败）回 400、其余未知异常回 500 并落日志，禁止把内部故障（连接池、未捕获异常）错标成用户输入的 400，也不得新增裸 `throw "字符串"`。各服务的输入校验异常（如 operation 的 `InputError`、`CoverageError`、telemetry 的 `GrowthGridError`、video 的 `ai-event` 校验）应继承 `ValidationError` 以保持 400。
 - 非法枚举查询参数直接返回 400，禁止静默筛空数据；前后端筛选参数命名与逻辑严格一致。
 - 农事任务类型白名单六码：`TILLAGE / SEEDING / IRRIGATION / WEEDING / SPRAYING / FERTILIZATION`，非法类型返回 400。
 - 环境变量解析函数（如 `buildQWeatherFromEnv`）必须容错：缺凭据/配置不满足时返回 undefined 由调用方跳过功能，可能抛错的构造（如 createQWeatherClient）用 try/catch 包裹后降级，严禁因配置错误导致服务启动崩溃。

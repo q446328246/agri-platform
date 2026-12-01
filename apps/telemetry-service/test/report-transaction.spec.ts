@@ -125,7 +125,8 @@ describe("遥测上报事务边界", () => {
   it("outbox 写入失败时整个事务回滚，不返回成功", async () => {
     await withServer(async (base, harness) => {
       const result = await report(base, 18);
-      expect(result.status).toBe(400);
+      // outbox 写入失败属内部故障，收敛后回 500；回滚与「不返回成功」的断言不变
+      expect(result.status).toBe(500);
       expect(result.body.message).toBe("outbox unavailable");
       expect(harness.writes.map((write) => write.kind)).toEqual(["reading", "alert", "outbox"]);
       expect(harness.writes.every((write) => write.tx === harness.tx)).toBe(true);
