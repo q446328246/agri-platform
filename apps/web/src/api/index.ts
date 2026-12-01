@@ -16,6 +16,7 @@ import type {
   DataAsset, DataAssetCategory, DataDictionaryEntry, TaskWeatherConflict,
   BackupRecord, BackupRunResult,
   MonitorServiceStatus, MonitorRule, MonitorAlert,
+  DeadLetterRecord, DeadLetterStatus,
   PredictionRecord, PredictionMetric, PredictionLevel,
   TractorJob, TractorSafetyEvent, TractorOperationType, TractorJobStatus, TractorSafetyKind, TractorJobDetail,
 } from '@/types'
@@ -519,6 +520,14 @@ export const platformApi = {
   /** 手动触发一轮巡检，返回巡检后的最新状态 */
   runMonitorCheck(): Promise<MonitorServiceStatus[]> {
     return post<MonitorServiceStatus[]>('/platform/monitor/check', {})
+  },
+  /** 事件死信台账：按消费者组/主题/状态筛选 + 分页，按最新更新时间倒序由服务端决定 */
+  getDeadLetters(params?: { page?: number; size?: number; consumerGroup?: string; topic?: string; status?: DeadLetterStatus }): Promise<PageResult<DeadLetterRecord>> {
+    return get<PageResult<DeadLetterRecord>>('/platform/event-dead-letters', cleanParams(params))
+  },
+  /** 申请人工重放：仅待处理死信受理，由原消费者组领取执行；成功后状态转为已重放 */
+  replayDeadLetter(id: string): Promise<DeadLetterRecord> {
+    return post<DeadLetterRecord>(`/platform/event-dead-letters/${encodeURIComponent(id)}/replay`, {})
   }
 }
 

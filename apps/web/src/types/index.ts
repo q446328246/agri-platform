@@ -709,6 +709,37 @@ export interface MonitorAlert {
   resolvedAt?: string
 }
 
+// 事件死信（@agri/mq）：重试耗尽后落库、等待人工重放
+export type DeadLetterStatus = 'PENDING' | 'REPLAY_REQUESTED' | 'REPLAYED'
+
+export interface DeadLetterEvent {
+  eventId: string
+  topic: string
+  version: number
+  occurredAt: string
+  producer: string
+  tenantId: string
+  traceId?: string
+  payload?: unknown
+}
+
+export interface DeadLetterRecord {
+  id: string
+  consumerGroup: string
+  event: DeadLetterEvent
+  errorMessage: string
+  attempts: number
+  status: DeadLetterStatus
+  replayCount: number
+  createdAt: string
+  updatedAt: string
+  replayOwner?: string
+  replayUntil?: string
+  replayRequestedAt?: string
+  replayRequestedBy?: string
+  replayedAt?: string
+}
+
 // 预测指标（C3）：墒情趋势、虫害风险、产量估算
 export type PredictionMetric = 'SOIL_MOISTURE' | 'PEST_RISK' | 'YIELD'
 
