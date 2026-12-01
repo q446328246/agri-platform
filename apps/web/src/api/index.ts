@@ -18,6 +18,7 @@ import type {
   MonitorServiceStatus, MonitorRule, MonitorAlert,
   DeadLetterRecord, DeadLetterStatus,
   PredictionRecord, PredictionMetric, PredictionLevel,
+  PrescriptionRecord, PrescriptionStatus, PrescriptionExecution, PrescriptionOutcome,
   TractorJob, TractorSafetyEvent, TractorOperationType, TractorJobStatus, TractorSafetyKind, TractorJobDetail,
 } from '@/types'
 
@@ -1147,6 +1148,22 @@ export const decisionApi = {
   /** 立即执行一轮全量预测（与定时扫描同一入口） */
   runPredictions(): Promise<{ status: string }> {
     return post<{ status: string }>('/decision/predictions/run', {})
+  },
+  /** 处方台账：按地块/状态查询历史处方（含输入快照与命中规则） */
+  getPrescriptions(params?: { plotCode?: string; status?: PrescriptionStatus; page?: number; size?: number }): Promise<PageResult<PrescriptionRecord>> {
+    return get<PageResult<PrescriptionRecord>>('/decision/prescriptions', cleanParams(params))
+  },
+  /** 处方执行回流：处方下发后实际用水/肥量与作业时长（可按处方或地块过滤） */
+  getPrescriptionExecutions(params?: { prescriptionId?: string; plotCode?: string; page?: number; size?: number }): Promise<PageResult<PrescriptionExecution>> {
+    return get<PageResult<PrescriptionExecution>>('/decision/executions', cleanParams(params))
+  },
+  /** 处方最近一次效果评估（尚未评估时服务端返回 404） */
+  getPrescriptionOutcome(id: string): Promise<PrescriptionOutcome> {
+    return get<PrescriptionOutcome>(`/decision/prescriptions/${encodeURIComponent(id)}/outcome`)
+  },
+  /** 记录处方效果评估：执行后实测含水率，可选按建议写回阈值规则 */
+  evaluatePrescriptionOutcome(id: string, data: { soilMoistureAfter: number; target?: number; note?: string; applySuggestion?: boolean }): Promise<{ outcome: PrescriptionOutcome; rule: unknown }> {
+    return post<{ outcome: PrescriptionOutcome; rule: unknown }>(`/decision/prescriptions/${encodeURIComponent(id)}/outcome`, data)
   }
 }
 

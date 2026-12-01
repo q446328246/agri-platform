@@ -740,6 +740,88 @@ export interface DeadLetterRecord {
   replayedAt?: string
 }
 
+// 决策处方台账（decision-service）：处方留痕、执行回流与效果评估
+export type PrescriptionStatus = 'RECOMMENDED' | 'NO_ACTION'
+
+/** 处方明细，与契约 PrescriptionItem 同源；materialCode 取自农资字典 */
+export interface PrescriptionItem {
+  gridCode?: string
+  areaMu?: number
+  targetMm?: number
+  materialCode: string
+  dosage: number
+  windowStart: string
+  windowEnd: string
+}
+
+export interface PrescriptionMatchedRule {
+  id: string
+  name: string
+  expression: string
+  action: unknown
+}
+
+export interface PrescriptionRecord {
+  id: string
+  plotCode: string
+  plotName: string
+  status: PrescriptionStatus
+  soilMoisture?: number
+  rainProbability?: number
+  growthStage: string
+  inputs: Record<string, unknown>
+  matchedRules: PrescriptionMatchedRule[]
+  actions: PrescriptionItem[]
+  generatedAt: string
+  issuedAt?: string
+}
+
+/** 处方执行回流：结单指令实际用水/肥量与作业时长 */
+export type PrescriptionPlanType = 'irrigation' | 'fertilization'
+
+export interface PrescriptionExecution {
+  id: string
+  prescriptionId: string
+  commandId: string
+  plotCode: string
+  planType: PrescriptionPlanType
+  deviceId: string
+  waterVolume?: number
+  waterVolumeSource?: 'DEVICE' | 'PLAN'
+  fertilizerKg?: number
+  fertilizerSource?: 'DEVICE' | 'PLAN'
+  durationMin: number
+  durationSource: 'DEVICE' | 'RUNTIME'
+  finishedAt: string
+  eventId: string
+  recordedAt: string
+}
+
+/** 处方效果评估：执行后实测含水率与是否达到目标，可按建议调优阈值 */
+export interface ThresholdSuggestion {
+  ruleId: string
+  ruleName: string
+  currentThreshold: number
+  suggestedThreshold: number
+  reason: string
+}
+
+export interface PrescriptionOutcome {
+  id: string
+  prescriptionId: string
+  plotCode: string
+  ruleId?: string
+  soilMoistureBefore: number
+  soilMoistureAfter: number
+  target: number
+  delta: number
+  effective: boolean
+  suggestion?: ThresholdSuggestion
+  applied: boolean
+  note: string
+  evaluatedAt: string
+}
+
 // 预测指标（C3）：墒情趋势、虫害风险、产量估算
 export type PredictionMetric = 'SOIL_MOISTURE' | 'PEST_RISK' | 'YIELD'
 

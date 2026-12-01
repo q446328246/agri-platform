@@ -172,6 +172,12 @@ const routes: RouteRecordRaw[] = [
             name: 'DecisionPrediction',
             component: () => import('@/views/decision/Prediction.vue'),
             meta: { title: '预测预警', permission: 'decision:read' }
+          },
+          {
+            path: 'prescriptions',
+            name: 'DecisionPrescriptions',
+            component: () => import('@/views/decision/Prescriptions.vue'),
+            meta: { title: '处方台账', permission: 'decision:read' }
           }
         ]
       },

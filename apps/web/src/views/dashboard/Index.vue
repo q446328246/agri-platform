@@ -261,6 +261,7 @@ const panelComps: Record<string, Component> = {
   '/decision/ask': markRaw(defineAsyncComponent(() => import('@/views/decision/Ask.vue'))),
   '/decision/knowledge': markRaw(defineAsyncComponent(() => import('@/views/decision/Knowledge.vue'))),
   '/decision/prediction': markRaw(defineAsyncComponent(() => import('@/views/decision/Prediction.vue'))),
+  '/decision/prescriptions': markRaw(defineAsyncComponent(() => import('@/views/decision/Prescriptions.vue'))),
   '/weather': markRaw(defineAsyncComponent(() => import('@/views/weather/Index.vue'))),
   '/finance': markRaw(defineAsyncComponent(() => import('@/views/finance/Index.vue'))),
   '/trace': markRaw(defineAsyncComponent(() => import('@/views/trace/Index.vue'))),
@@ -308,6 +309,7 @@ const menuGroups: MenuGroup[] = [
       { label: '智能问答', panel: '/decision/ask', perm: 'decision:read' },
       { label: '农艺知识库', panel: '/decision/knowledge', perm: 'decision:read' },
       { label: '预测预警', panel: '/decision/prediction', perm: 'decision:read' },
+      { label: '处方台账', panel: '/decision/prescriptions', perm: 'decision:read' },
     ],
   },
   {
