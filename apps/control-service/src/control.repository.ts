@@ -223,8 +223,8 @@ const COLUMNS =
   "id, tenant_id, device_id, plot_code, operator_id, confirmed_at, type, parameters, status, origin, source_event_id, idempotency_key, reason, scheduled_at, sent_at, acked_at, paused_at, resumed_at, finished_at, receipt_message, result_json, version, created_at";
 
 function overdueThresholdSql(param: string): string {
-  // 保留 numeric 精度并在传入 make_interval 前封顶，不把大作业时长窄化成 int。
-  return `LEAST(GREATEST(CEIL(${param}::numeric), CEIL(COALESCE(CASE WHEN jsonb_typeof(parameters->'plan'->'totalDurationMin') = 'number' THEN (parameters->'plan'->>'totalDurationMin')::numeric ELSE 0 END, 0) + 1), 1), ${MAX_EFFECTIVE_TIMEOUT_MIN})`;
+  // 保留 numeric 精度完成封顶，再转成 make_interval 要求的整数分钟。
+  return `LEAST(GREATEST(CEIL(${param}::numeric), CEIL(COALESCE(CASE WHEN jsonb_typeof(parameters->'plan'->'totalDurationMin') = 'number' THEN (parameters->'plan'->>'totalDurationMin')::numeric ELSE 0 END, 0) + 1), 1), ${MAX_EFFECTIVE_TIMEOUT_MIN})::integer`;
 }
 
 /** SQL 回执时序围栏；与内存 transitionTimingAllowed 使用同一套 sent/acked/paused/resumed 口径 */
