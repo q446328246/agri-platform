@@ -58,7 +58,8 @@ describe("四情监控接口", () => {
         metric: "airHumidity",
         value: 35,
         unit: "%",
-        recordedAt: "2026-11-05T02:00:00Z",
+        // 相对当下：写死日期会随质量判定的 30 天陈旧窗过期而被抑制告警
+        recordedAt: new Date(Date.now() - 3600_000).toISOString(),
       });
       expect(breached.status).toBe(201);
       expect(breached.body.data.alert).toMatchObject({ level: "WARNING", message: "空气湿度低于适宜下限" });

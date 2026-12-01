@@ -26,7 +26,13 @@ async function send(base: string, method: string, path: string, payload?: unknow
 describe("遥测服务 HTTP 接口", () => {
   it("上报读数、按阈值生成告警并保留历史", async () => {
     await withServer(async (base) => {
-      const times = ["2026-11-01T01:00:00Z", "2026-11-01T02:00:00Z", "2026-11-01T03:00:00Z"];
+      const HOUR = 3600_000;
+      const now = Date.now();
+      const times = [
+        new Date(now - 3 * HOUR).toISOString(),
+        new Date(now - 2 * HOUR).toISOString(),
+        new Date(now - 1 * HOUR).toISOString(),
+      ];
       for (let i = 0; i < times.length; i += 1) {
         const value = i === times.length - 1 ? 18 : 42;
         const reported = await send(base, "POST", "/api/v1/telemetry/report", {
@@ -46,9 +52,11 @@ describe("遥测服务 HTTP 接口", () => {
       expect(latest.body.data).toHaveLength(1);
       expect(latest.body.data[0].value).toBe(18);
 
-      const history = await send(base, "GET", "/api/v1/telemetry/history?deviceId=device-soil-003&metric=soilMoisture&from=2026-11-01T01:30:00Z&to=2026-11-01T02:30:00Z");
+      const from = new Date(now - 2.5 * HOUR).toISOString();
+      const to = new Date(now - 1.5 * HOUR).toISOString();
+      const history = await send(base, "GET", `/api/v1/telemetry/history?deviceId=device-soil-003&metric=soilMoisture&from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`);
       expect(history.body.data).toHaveLength(1);
-      expect(history.body.data[0].recordedAt).toBe("2026-11-01T02:00:00.000Z");
+      expect(history.body.data[0].value).toBe(42);
 
       const series = await send(base, "GET", "/api/v1/telemetry/history/series?deviceId=device-soil-003&metric=soilMoisture");
       expect(series.body.data.map((point: { value: number }) => point.value)).toEqual([42, 42, 18]);
@@ -69,11 +77,15 @@ describe("遥测服务 HTTP 接口", () => {
 
   it("分层土壤：按深度分别保留最新读数，历史可按地块与深度筛选", async () => {
     await withServer(async (base) => {
+      const HOUR = 3600_000;
+      const now = Date.now();
+      const t1 = new Date(now - 2 * HOUR).toISOString();
+      const t2 = new Date(now - 1 * HOUR).toISOString();
       const plot = "511723-000001-01-00001-0000-5";
       // 同一设备同一指标，浅层 20cm 与深层 60cm 各上报两次，最新值应分别保留
       for (const depthCm of [20, 60]) {
-        await send(base, "POST", "/api/v1/telemetry/report", { deviceId: "device-soil-009", plotCode: plot, metric: "soilMoisture", value: 35, unit: "%", recordedAt: "2026-11-01T01:00:00Z", depthCm });
-        await send(base, "POST", "/api/v1/telemetry/report", { deviceId: "device-soil-009", plotCode: plot, metric: "soilMoisture", value: depthCm === 20 ? 22 : 48, unit: "%", recordedAt: "2026-11-01T02:00:00Z", depthCm });
+        await send(base, "POST", "/api/v1/telemetry/report", { deviceId: "device-soil-009", plotCode: plot, metric: "soilMoisture", value: 35, unit: "%", recordedAt: t1, depthCm });
+        await send(base, "POST", "/api/v1/telemetry/report", { deviceId: "device-soil-009", plotCode: plot, metric: "soilMoisture", value: depthCm === 20 ? 22 : 48, unit: "%", recordedAt: t2, depthCm });
       }
 
       const latest = await send(base, "GET", "/api/v1/telemetry/latest?deviceId=device-soil-009");

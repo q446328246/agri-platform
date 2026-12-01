@@ -2,7 +2,7 @@ import "reflect-metadata";
 
 import { EventTopic } from "@agri/contracts";
 import type { FertilizationFinishedPayload, IrrigationFinishedPayload } from "@agri/contracts";
-import { EventLogPublisher, InMemoryEventLogStore } from "@agri/mq";
+import { EventLogPublisher, InMemoryDeadLetterStore, InMemoryEventLogStore } from "@agri/mq";
 import { describe, expect, it } from "vitest";
 import type { AddressInfo } from "node:net";
 
@@ -74,11 +74,14 @@ function setup(prescriptionIds = ["presc-1"]) {
   const prescriptions = new InMemoryPrescriptionRepository(prescriptionIds.map((id) => prescriptionRecord(id)));
   const publisher = new EventLogPublisher(store, { tenantId: "tenant-demo", traceId: "control-finished", producer: "control" });
   const failures: Array<{ topic: string; message: string; attempt: number }> = [];
+  // 与生产装配一致：失败事件重试耗尽后落死信，位点才推进；没死信存储时 pollOnce 会中断且不计数
+  const deadLetters = new InMemoryDeadLetterStore();
   const { consumer } = createDecisionEventConsumer(executions, prescriptions, store, {
     pollIntervalMs: 20,
+    deadLetters,
     onError: (topic, _eventId, error, attempt) => failures.push({ topic, message: error.message, attempt }),
   });
-  return { store, executions, prescriptions, publisher, consumer, failures };
+  return { store, executions, prescriptions, publisher, consumer, failures, deadLetters };
 }
 
 describe("处方执行回流消费", () => {
@@ -177,7 +180,7 @@ describe("处方执行回流消费", () => {
   });
 
   it("处方不存在时失败并留下原因，不写一条指向空处方的记录", async () => {
-    const { executions, publisher, consumer, failures } = setup();
+    const { executions, publisher, consumer, failures, deadLetters } = setup();
 
     await publisher.publish(EventTopic.ControlIrrigationFinished, irrigation({ prescriptionId: "presc-missing" }));
     expect(await consumer.pollOnce()).toBe(1);
@@ -187,10 +190,14 @@ describe("处方执行回流消费", () => {
     expect(failures.map((failure) => failure.attempt)).toEqual(failures.map((_, index) => index + 1));
     expect(new Set(failures.map((failure) => failure.topic))).toEqual(new Set([EventTopic.ControlIrrigationFinished]));
     expect(failures.every((failure) => failure.message.includes("presc-missing"))).toBe(true);
+    // 耗尽重试后落死信，位点才推进——失败事实可被人工查看与重放
+    const dead = await deadLetters.list({ status: "PENDING" });
+    expect(dead.total).toBe(1);
+    expect(dead.items[0]?.errorMessage).toContain("presc-missing");
   });
 
   it("载荷字段非法同样失败，脏数据不进留痕", async () => {
-    const { executions, publisher, consumer, failures } = setup();
+    const { executions, publisher, consumer, failures, deadLetters } = setup();
 
     await publisher.publish(EventTopic.ControlFertilizationFinished, { ...fertilization(), durationMin: -1 });
     await publisher.publish(EventTopic.ControlFertilizationFinished, { ...fertilization(), commandId: "cmd-fert-2", fertilizerKg: Number.NaN });
@@ -199,6 +206,9 @@ describe("处方执行回流消费", () => {
     expect(executions.all()).toHaveLength(0);
     expect(failures.map((failure) => failure.message)).toContain("结单事件作业时长非法");
     expect(failures.map((failure) => failure.message)).toContain("结单事件 fertilizerKg 非法");
+    const dead = await deadLetters.list({ status: "PENDING" });
+    expect(dead.total).toBe(2);
+    expect(dead.items.map((record) => record.errorMessage).sort()).toEqual(["结单事件 fertilizerKg 非法", "结单事件作业时长非法"]);
   });
 
   it("轮询位点按主题推进：第二次轮询不重复处理已回流的事件", async () => {

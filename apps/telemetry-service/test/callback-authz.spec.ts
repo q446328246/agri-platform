@@ -20,8 +20,9 @@ async function send(base: string, method: string, path: string, payload?: unknow
   return { status: response.status, body: await response.json() };
 }
 
-const reading = { deviceId: "device-soil-001", plotCode: "P-001", metric: "soilMoisture", value: 30, unit: "%", recordedAt: "2026-11-10T01:00:00Z" };
-const pest = { plotCode: "P-001", deviceId: "camera-001", pestType: "稻飞虱", level: 2, confidence: 0.9, detectedAt: "2026-11-10T02:00:00Z" };
+// 时间戳取相对当下：写死的日期会随质量判定（30 天陈旧窗）一起过期，鉴权断言与时效无关
+const reading = { deviceId: "device-soil-001", plotCode: "P-001", metric: "soilMoisture", value: 30, unit: "%", recordedAt: new Date(Date.now() - 3600_000).toISOString() };
+const pest = { plotCode: "P-001", deviceId: "camera-001", pestType: "稻飞虱", level: 2, confidence: 0.9, detectedAt: new Date(Date.now() - 1800_000).toISOString() };
 
 afterEach(() => {
   vi.unstubAllEnvs();
