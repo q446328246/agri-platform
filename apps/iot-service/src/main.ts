@@ -158,6 +158,8 @@ async function bootstrap(): Promise<void> {
       ...(process.env.DEVICE_CALLBACK_TOKEN ? { deviceToken: process.env.DEVICE_CALLBACK_TOKEN } : {}),
       resolveDeviceId: async (deviceNo) => (await devices.findByDeviceNo(tenantId, deviceNo))?.id ?? null,
       onDeviceActivity: async (deviceId) => { await devices.markActive(tenantId, deviceId, new Date().toISOString()); },
+      // 断网续传：上报失败的点进边缘本地缓存，恢复后补传；容量可由 IOT_PULL_SPOOL_CAPACITY 调整，0 关闭
+      spool: { capacity: Number(process.env.IOT_PULL_SPOOL_CAPACITY ?? 5000) },
     });
     pullAdapter.start();
     console.log(`iot-service 拉取接入已启动：${pullSources.length} 个源`);

@@ -114,6 +114,80 @@ describe("createPullAdapter.pullOnce", () => {
   });
 });
 
+describe("createPullAdapter 断网续传（边缘本地缓存）", () => {
+  /** 按调用序号返回预设响应的 fetch：用于模拟「先断网、后恢复」 */
+  function stagedFetch(steps: Array<{ throw?: boolean; status?: number; json?: unknown }>) {
+    const reports: Captured[] = [];
+    let index = 0;
+    const impl = (async (input: string | URL, init?: RequestInit) => {
+      const url = String(input);
+      const step = steps[Math.min(index, steps.length - 1)]!;
+      index += 1;
+      if (step.throw) throw new Error("ECONNREFUSED");
+      if (url.includes("/api/v1/telemetry/report")) {
+        const body: Record<string, unknown> = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+        reports.push({ url, method: (init?.method ?? "GET").toUpperCase(), headers: {}, body });
+      }
+      return new Response(step.json === undefined ? null : JSON.stringify(step.json), { status: step.status ?? 200, headers: { "content-type": "application/json" } });
+    }) as unknown as typeof fetch;
+    return { impl, reports };
+  }
+
+  it("上报中断时点进缓存不丢，恢复后 flush 按原采集时间戳补传", async () => {
+    const { impl, reports } = stagedFetch([
+      { json: [{ metric: "soilMoisture", value: 33, deviceNo: "VENDOR-1", recordedAt: "2026-12-01T00:00:00Z" }] }, // source 拉取
+      { throw: true }, // report 首次断网
+      { status: 200 }, // flush 补传成功
+    ]);
+    const adapter = createPullAdapter({ ...baseOptions, sources: [{ name: "v", url: "http://vendor.test/x", intervalMs: 60000 }], fetchImpl: impl });
+    expect(await adapter.pullOnce()).toBe(0);
+    expect(adapter.spoolSize()).toBe(1);
+    expect(await adapter.flush()).toBe(1);
+    expect(adapter.spoolSize()).toBe(0);
+    expect(reports[0]!.body).toMatchObject({ deviceId: "device-abc", metric: "soilMoisture", value: 33, recordedAt: "2026-12-01T00:00:00Z" });
+  });
+
+  it("缺 recordedAt 的点入缓存时冻结采集时间，补传用冻结值而非补传时刻", async () => {
+    let clock = Date.parse("2026-12-01T05:00:00.000Z");
+    const { impl, reports } = stagedFetch([
+      { json: [{ metric: "temp", value: 20, deviceNo: "VENDOR-1" }] },
+      { status: 500 }, // report 5xx
+      { status: 200 }, // flush
+    ]);
+    const adapter = createPullAdapter({ ...baseOptions, sources: [{ name: "v", url: "http://vendor.test/x", intervalMs: 60000 }], fetchImpl: impl, now: () => clock });
+    await adapter.pullOnce();
+    expect(adapter.spoolSize()).toBe(1);
+    clock = Date.parse("2026-12-01T06:30:00.000Z"); // 补传时钟已推进
+    await adapter.flush();
+    // 首次 5xx 那次用的是原始点（无 recordedAt），补传那次才带冻结时间
+    expect(reports.at(-1)!.body).toMatchObject({ recordedAt: "2026-12-01T05:00:00.000Z" });
+  });
+
+  it("4xx 永久拒绝的点不进缓存，避免脏数据反复重试占满缓存", async () => {
+    const { impl } = stagedFetch([
+      { json: [{ metric: "soilMoisture", value: 33, deviceNo: "VENDOR-1", recordedAt: "2026-12-01T00:00:00Z" }] },
+      { status: 400 }, // report 被业务侧拒绝
+    ]);
+    const adapter = createPullAdapter({ ...baseOptions, sources: [{ name: "v", url: "http://vendor.test/x", intervalMs: 60000 }], fetchImpl: impl });
+    expect(await adapter.pullOnce()).toBe(0);
+    expect(adapter.spoolSize()).toBe(0);
+  });
+
+  it("缓存满仓淘汰最旧点，保留最近数据", async () => {
+    const { impl } = stagedFetch([
+      { json: [
+        { metric: "m1", value: 1, deviceNo: "VENDOR-1" },
+        { metric: "m2", value: 2, deviceNo: "VENDOR-1" },
+        { metric: "m3", value: 3, deviceNo: "VENDOR-1" },
+      ] },
+      { throw: true }, { throw: true }, { throw: true }, // 全部断网
+    ]);
+    const adapter = createPullAdapter({ ...baseOptions, sources: [{ name: "v", url: "http://vendor.test/x", intervalMs: 60000 }], fetchImpl: impl, spool: { capacity: 2 } });
+    await adapter.pullOnce();
+    expect(adapter.spoolSize()).toBe(2);
+  });
+});
+
 describe("parsePullSources", () => {
   it("解析合法配置，缺省周期与 GET 方法", () => {
     const sources = parsePullSources(JSON.stringify([

@@ -6,6 +6,9 @@
  * 同一条 report 契约。厂商字段差异全部挡在 `mapping` 里，换品牌只改配置不动业务代码。
  *
  * 拉取源由 `IOT_PULL_SOURCES`（JSON 数组）或编程注入给出；`IOT_PULL_ENABLED=1` 才启动。
+ *
+ * 断网续传（需求 13.1）：上报中转失败（网络不可达或 5xx）的点先进本地缓存、按采集时间戳暂存，
+ * 链路恢复后定时补传；遥测落库按 (deviceId, metric, depthCm, recordedAt) 幂等去重，补传重复不多记。
  */
 
 export interface PullPoint {
@@ -54,6 +57,8 @@ export interface PullAdapterOptions {
   fetchImpl?: typeof fetch;
   logger?: PullAdapterLogger;
   now?: () => number;
+  /** 边缘本地缓存（断网续传）：上报失败的点按冻结时间戳暂存，恢复后补传；capacity 缺省 5000，0 关闭 */
+  spool?: { capacity?: number };
 }
 
 export interface PullAdapter {
@@ -61,6 +66,10 @@ export interface PullAdapter {
   stop(): Promise<void>;
   /** 立即拉取全部源一轮；返回成功转发的点数，供测试与手动触发 */
   pullOnce(): Promise<number>;
+  /** 当前待补传的缓存点数 */
+  spoolSize(): number;
+  /** 立即补传一轮缓存点；返回成功补传数，网络/5xx 保留待下轮 */
+  flush(): Promise<number>;
 }
 
 /** 平台字段默认从厂商同名字段取；这些是可直接透传的字段 */
@@ -118,6 +127,10 @@ export function createPullAdapter(options: PullAdapterOptions): PullAdapter {
   const timers: Array<ReturnType<typeof setInterval>> = [];
   let stopping = false;
   const active = new Set<Promise<unknown>>();
+  // 边缘本地缓存：上报失败（网络不可达或 5xx）的点按冻结时间戳暂存，恢复后补传。
+  // 遥测按 (deviceId, metric, depthCm, recordedAt) 幂等去重，补传重复不会多记一笔。
+  const spoolCapacity = Math.max(0, options.spool?.capacity ?? 5000);
+  const spool: Array<{ point: PullPoint; deviceId: string }> = [];
 
   const headers = (extra?: Record<string, string>): Record<string, string> => ({
     "content-type": "application/json",
@@ -126,22 +139,55 @@ export function createPullAdapter(options: PullAdapterOptions): PullAdapter {
     ...(extra ?? {}),
   });
 
-  async function report(point: PullPoint, deviceId: string): Promise<boolean> {
-    const response = await fetchImpl(`${telemetryBase}/api/v1/telemetry/report`, {
-      method: "POST",
-      headers: headers(),
-      body: JSON.stringify({
-        deviceId,
-        metric: point.metric,
-        value: point.value,
-        ...(point.plotCode !== undefined ? { plotCode: point.plotCode } : {}),
-        ...(point.unit !== undefined ? { unit: point.unit } : {}),
-        ...(point.recordedAt !== undefined ? { recordedAt: point.recordedAt } : {}),
-        ...(point.depthCm !== undefined ? { depthCm: point.depthCm } : {}),
-      }),
-      signal: AbortSignal.timeout(5000),
-    });
-    return response.ok;
+  /**
+   * 上报一个点，返回三分结果：sent 成功、retry 值得补传（网络中断或 5xx）、drop 永久拒绝（4xx 脏数据）。
+   * 只有 retry 才进本地缓存，脏点不占缓存也不反复重试。
+   */
+  async function deliver(point: PullPoint, deviceId: string): Promise<"sent" | "retry" | "drop"> {
+    let response: Response;
+    try {
+      response = await fetchImpl(`${telemetryBase}/api/v1/telemetry/report`, {
+        method: "POST",
+        headers: headers(),
+        body: JSON.stringify({
+          deviceId,
+          metric: point.metric,
+          value: point.value,
+          ...(point.plotCode !== undefined ? { plotCode: point.plotCode } : {}),
+          ...(point.unit !== undefined ? { unit: point.unit } : {}),
+          ...(point.recordedAt !== undefined ? { recordedAt: point.recordedAt } : {}),
+          ...(point.depthCm !== undefined ? { depthCm: point.depthCm } : {}),
+        }),
+        signal: AbortSignal.timeout(5000),
+      });
+    } catch {
+      return "retry";
+    }
+    if (response.ok) return "sent";
+    return [400, 404].includes(response.status) ? "drop" : "retry";
+  }
+
+  /** 冻结采集时间：没有 recordedAt 的先补一个，补传时才反映真实采集时刻而非补传时刻 */
+  function freeze(point: PullPoint): PullPoint {
+    return point.recordedAt !== undefined ? point : { ...point, recordedAt: new Date(now()).toISOString() };
+  }
+
+  function enqueue(point: PullPoint, deviceId: string): void {
+    if (spoolCapacity === 0) return;
+    spool.push({ point: freeze(point), deviceId });
+    // 满仓淘汰最旧的点：边缘缓存优先保最近数据，被淘汰的记一条告警便于察觉断网过久
+    while (spool.length > spoolCapacity) {
+      const dropped = spool.shift();
+      logger.warn("边缘缓存已满，淘汰最旧点", { deviceId: dropped?.deviceId, metric: dropped?.point.metric });
+    }
+  }
+
+  async function forwardPoint(point: PullPoint, deviceId: string): Promise<"sent" | "retry" | "drop"> {
+    const result = await deliver(point, deviceId);
+    if (result === "sent" && options.onDeviceActivity) {
+      await Promise.resolve(options.onDeviceActivity(deviceId)).catch(() => undefined);
+    }
+    return result;
   }
 
   async function pullSource(source: PullSourceConfig): Promise<number> {
@@ -168,14 +214,15 @@ export function createPullAdapter(options: PullAdapterOptions): PullAdapter {
       if (!deviceId && point.deviceNo) deviceId = await options.resolveDeviceId(point.deviceNo).catch(() => null);
       if (!deviceId) { logger.warn("拉取点未匹配到台账设备，已跳过", { source: source.name, deviceNo: point.deviceNo }); continue; }
       try {
-        if (await report(point, deviceId)) {
-          forwarded += 1;
-          if (options.onDeviceActivity) await Promise.resolve(options.onDeviceActivity(deviceId)).catch(() => undefined);
-        }
+        const result = await forwardPoint(point, deviceId);
+        if (result === "sent") forwarded += 1;
+        else if (result === "retry") enqueue(point, deviceId);
       } catch (error) {
+        // 自身逻辑异常（非网络）不缓存，避免坏点占满缓存
         logger.warn("拉取点上报遥测失败", { source: source.name, error: error instanceof Error ? error.message : String(error) });
       }
     }
+    if (spool.length > 0) logger.info("遥测暂存待补传", { source: source.name, pending: spool.length });
     return forwarded;
   }
 
@@ -183,6 +230,20 @@ export function createPullAdapter(options: PullAdapterOptions): PullAdapter {
     let total = 0;
     for (const source of options.sources) total += await pullSource(source);
     return total;
+  }
+
+  /** 按 FIFO 补传缓存点：遇永久拒绝丢弃、遇中断保留其余待下轮，保持时序不跳点 */
+  async function flush(): Promise<number> {
+    let sent = 0;
+    while (spool.length > 0 && !stopping) {
+      const head = spool[0]!;
+      const result = await forwardPoint(head.point, head.deviceId);
+      if (result === "sent") { spool.shift(); sent += 1; continue; }
+      if (result === "drop") { spool.shift(); continue; }
+      break;
+    }
+    if (sent > 0) logger.info("边缘缓存补传完成", { sent, pending: spool.length });
+    return sent;
   }
 
   return {
@@ -203,6 +264,16 @@ export function createPullAdapter(options: PullAdapterOptions): PullAdapter {
         timers.push(timer);
         logger.info("拉取源已启动", { source: source.name, intervalMs: interval });
       }
+      // 补传定时器：与拉取解耦，链路恢复后按固定节拍回放缓存
+      if (options.sources.length > 0 && spoolCapacity > 0) {
+        const flushTimer = setInterval(() => {
+          const task = flush().catch((error) => logger.warn("边缘缓存补传失败", { error: String(error) }));
+          active.add(task);
+          void task.finally(() => active.delete(task));
+        }, 5000);
+        flushTimer.unref();
+        timers.push(flushTimer);
+      }
     },
     async stop(): Promise<void> {
       stopping = true;
@@ -211,6 +282,8 @@ export function createPullAdapter(options: PullAdapterOptions): PullAdapter {
       await Promise.allSettled([...active]);
     },
     pullOnce,
+    flush,
+    spoolSize: () => spool.length,
   };
 }
 
