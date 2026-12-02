@@ -4,6 +4,7 @@ import { keywordHits, likePattern, toIsoTimestamp, ulid } from "@agri/shared";
 import simulatorFixtures from "./device-simulator.config.json" with { type: "json" };
 import { DEFAULT_DEVICE_PROTOCOL, getDeviceProtocolDriver } from "./device-binding.js";
 import type { DeviceProtocol, ModbusBinding } from "./device-binding.js";
+import type { LoraBinding } from "./lora-binding.js";
 import type { PlcDeviceConfig } from "./plc-binding.js";
 import type { MqttDeviceConfig } from "./mqtt-config.js";
 
@@ -79,7 +80,7 @@ export interface Device {
   /** 协议驱动标识；与 protocol 配套，新增协议时扩展驱动目录而不是改台账结构 */
   driverId: string;
   /** 现场接入绑定（地址 + 剖面）；协议为 HTTP 时省略 */
-  binding?: ModbusBinding | undefined;
+  binding?: ModbusBinding | LoraBinding | undefined;
   /** MQTT 设备自带连接配置；密码仅以密文保存，HTTP 响应不返回密文或证书正文 */
   mqtt?: MqttDeviceConfig | undefined;
   /** PLC 协议独立连接配置；不同驱动的字段由 plc-binding 按协议校验，不共用 Modbus binding */
@@ -103,7 +104,7 @@ export interface CreateDeviceInput {
   protocol?: DeviceProtocol | undefined;
   /** 省略时按协议取默认驱动；显式值必须与协议匹配 */
   driverId?: string | undefined;
-  binding?: ModbusBinding | undefined;
+  binding?: ModbusBinding | LoraBinding | undefined;
   mqtt?: MqttDeviceConfig | undefined;
   plc?: PlcDeviceConfig | undefined;
 }
@@ -127,7 +128,7 @@ export interface UpdateDeviceInput {
   /** 协议驱动：与 protocol 配套改，省略时按协议取默认驱动 */
   driverId?: string;
   /** 传 null 表示清空绑定（改回 HTTP 回调时用），省略表示不改绑定 */
-  binding?: ModbusBinding | null;
+  binding?: ModbusBinding | LoraBinding | null;
   /** MQTT 连接配置；传 null 表示切换协议时清空 */
   mqtt?: MqttDeviceConfig | null;
   /** PLC 连接配置；传 null 表示切换协议时清空 */
@@ -192,7 +193,7 @@ interface SimulatorFixture {
   deviceNo: string;
   name: string;
   protocol: DeviceProtocol;
-  binding?: ModbusBinding;
+  binding?: ModbusBinding | LoraBinding;
   plc?: PlcDeviceConfig;
 }
 

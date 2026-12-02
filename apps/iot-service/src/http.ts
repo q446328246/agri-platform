@@ -9,6 +9,8 @@ import { DEVICE_STATUSES, DEVICE_TYPES, DEFAULT_TENANT, InMemoryDeviceRepository
 import type { Device, DeviceRepository, DeviceStatus, DeviceType, UpdateDeviceInput } from "./device.repository.js";
 import { DEFAULT_DEVICE_PROTOCOL, DEVICE_PROTOCOLS, fieldAccessCatalogue, isPlcProtocol, normalizeBinding, resolveDeviceProtocolDriver } from "./device-binding.js";
 import type { DeviceProtocol, DeviceProtocolDriver, ModbusBinding } from "./device-binding.js";
+import type { LoraBinding } from "./lora-binding.js";
+import { decodeLoraUplink, parseLoraBinding } from "./lora-binding.js";
 import { normalizePlcConfig, publicPlcConfig } from "./plc-binding.js";
 import type { PlcDeviceConfig } from "./plc-binding.js";
 import { parseMqttConfig, publicMqttConfig } from "./mqtt-config.js";
@@ -27,11 +29,31 @@ import type { MqttDeviceProvisioner } from "./emqx-device-provisioner.js";
 /** 台账一屏最多取多少条，导出与下拉都按这个上限取全量 */
 const MAX_PAGE_SIZE = 200;
 
+/** LoRa 上行字段的转发结果 */
 export interface IotDependencies {
   devices?: DeviceRepository;
   mqttConfigCipher?: MqttConfigCipher;
   mqttProvisioner?: MqttDeviceProvisioner;
   mqttCaPath?: string;
+  /** LoRa 上行转发到遥测服务的注入点（测试替换；缺省打 TELEMETRY_SERVICE_URL 的 report 契约） */
+  forwardLoraUplink?: (fields: Array<{ metric: string; value: number; unit?: string; recordedAt: string }>) => Promise<number>;
+}
+
+async function defaultForwardLoraUplink(fields: Array<{ metric: string; value: number; unit?: string; recordedAt: string }>): Promise<number> {
+  if (fields.length === 0) return 0;
+  const base = (process.env.TELEMETRY_SERVICE_URL ?? "http://127.0.0.1:3004").replace(/\/+$/, "");
+  const headers = { "content-type": "application/json", "x-tenant-id": process.env.TENANT_ID ?? "tenant-demo", ...(process.env.DEVICE_CALLBACK_TOKEN ? { "x-device-token": process.env.DEVICE_CALLBACK_TOKEN } : {}) };
+  let forwarded = 0;
+  for (const field of fields) {
+    const response = await fetch(`${base}/api/v1/telemetry/report`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify(field),
+      signal: AbortSignal.timeout(5000),
+    });
+    if (response.ok) forwarded += 1;
+  }
+  return forwarded;
 }
 
 function send<T>(res: ServerResponse, status: number, data: T | null, traceId: string, message = ""): void {
@@ -76,7 +98,7 @@ function publicDevice(device: Device) {
   const driver = resolveDeviceProtocolDriver(device.protocol, device.driverId);
   const connection = driver.connectionKind === "MQTT"
     ? mqtt ? publicMqttConfig(mqtt) : null
-    : driver.connectionKind === "MODBUS_TCP" || driver.connectionKind === "MODBUS_RTU"
+    : driver.connectionKind === "MODBUS_TCP" || driver.connectionKind === "MODBUS_RTU" || driver.connectionKind === "LORAWAN"
       ? device.binding ?? null
       : driver.connectionKind === "PLC"
         ? plc ? publicPlcConfig(plc) : null
@@ -85,7 +107,7 @@ function publicDevice(device: Device) {
 }
 
 interface NormalizedConnection {
-  binding: ModbusBinding | null;
+  binding: ModbusBinding | LoraBinding | null;
   mqtt: MqttDeviceConfig | null;
   plc: PlcDeviceConfig | null;
   mqttPassword?: string;
@@ -103,6 +125,10 @@ function legacyConnection(body: Record<string, unknown>, driver: DeviceProtocolD
     return body.mqtt;
   }
   if (driver.connectionKind === "MODBUS_TCP" || driver.connectionKind === "MODBUS_RTU") {
+    if (body.mqtt !== undefined && body.mqtt !== null) throw new HttpError("只有 MQTT 协议需要 MQTT 连接配置");
+    return body.binding;
+  }
+  if (driver.connectionKind === "LORAWAN") {
     if (body.mqtt !== undefined && body.mqtt !== null) throw new HttpError("只有 MQTT 协议需要 MQTT 连接配置");
     return body.binding;
   }
@@ -132,6 +158,15 @@ function normalizeConnection(
     const value = raw as Record<string, unknown>;
     const merged = current?.binding && typeof raw === "object" && !Array.isArray(raw) ? { ...current.binding, ...value } : raw;
     return { binding: normalizeBinding(driver.protocol, merged, deviceType), mqtt: null, plc: null };
+  }
+  if (driver.connectionKind === "LORAWAN") {
+    const value = raw as Record<string, unknown>;
+    const merged = current?.binding && typeof raw === "object" && !Array.isArray(raw) ? { ...current.binding, ...value } : raw;
+    try {
+      return { binding: parseLoraBinding(merged), mqtt: null, plc: null };
+    } catch (error) {
+      throw new HttpError(error instanceof Error ? error.message : "LoRa 接入绑定非法");
+    }
   }
   if (!cipher) throw new HttpError("MQTT 配置加密密钥未配置", 503);
   const parsed = parseMqttConfig(raw, current?.mqtt, cipher);
@@ -167,7 +202,7 @@ export function createIotHttpServer(dependencies: IotDependencies = {}): Server 
       const denied = authorizeRequest(req, {
         read: "device:read",
         write: "device:control",
-        callbackPaths: ["/api/v1/device/heartbeat"],
+        callbackPaths: ["/api/v1/device/heartbeat", "/api/v1/telemetry/lora-uplink"],
       });
       if (denied) { send(res, denied.status, null, traceId, denied.message); return; }
       // 台账的读写都在这一租户内进行
@@ -181,6 +216,27 @@ export function createIotHttpServer(dependencies: IotDependencies = {}): Server 
         if (!DEVICE_STATUSES.includes(status as DeviceStatus)) throw new HttpError(`status 需为 ${DEVICE_STATUSES.join("/")}`);
         if (!(await devices.recordHeartbeat(tenantId, deviceId, status as DeviceStatus, new Date().toISOString()))) throw new HttpError("设备不存在", 404);
         send(res, 200, { deviceId, status }, traceId);
+        return;
+      }
+
+      // LoRaWAN 网关集成上行：NS 把上行帧 POST 过来，按设备画像解码后转发遥测落库。
+      // 设备定位按 binding.devEui；join 事件只点亮在线不进时序。
+      if (req.method === "POST" && url.pathname === "/api/v1/telemetry/lora-uplink") {
+        const body = await json(req);
+        const loraDevices = await devices.list(tenantId, { protocols: ["LORAWAN"] });
+        const target = loraDevices.find((item) => {
+          const lora = item.binding as LoraBinding | null;
+          return lora && "devEui" in lora && text(lora.devEui) === text(body.devEui);
+        });
+        if (!target) throw new HttpError("LoRa 设备未在台账登记该 devEui", 404);
+        const decoded = decodeLoraUplink(body, { id: target.id, binding: target.binding as LoraBinding });
+        if (decoded.joined) {
+          await devices.markActive(tenantId, target.id, new Date().toISOString());
+          send(res, 200, { deviceId: target.id, joined: true }, traceId);
+          return;
+        }
+        const forwarded = await (dependencies.forwardLoraUplink ?? defaultForwardLoraUplink)(decoded.fields);
+        send(res, 200, { deviceId: target.id, forwarded }, traceId);
         return;
       }
 

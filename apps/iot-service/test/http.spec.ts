@@ -244,8 +244,8 @@ describe("iot HTTP API", () => {
     const base = await start(createIotHttpServer());
     const list = await jsonOf(await fetch(`${base}/api/v1/devices?size=200`));
     const simulators = list.data.items.filter((item: { id: string }) => item.id.startsWith("device-demo-sim-"));
-    // MODBUS_RTU 走真实串口，无法进程内模拟，传输层由 modbus-rtu.spec 覆盖；模拟泵覆盖其余七种协议
-    expect(simulators.map((item: { protocol: string }) => item.protocol).sort()).toEqual(DEVICE_PROTOCOLS.filter((protocol) => protocol !== "MODBUS_RTU").sort());
+    // MODBUS_RTU 走真实串口、MODBUS_LORAWAN 走 NS 上行推送，都无法进程内模拟，传输层由各自单测覆盖；模拟泵覆盖其余协议
+    expect(simulators.map((item: { protocol: string }) => item.protocol).sort()).toEqual(DEVICE_PROTOCOLS.filter((protocol) => protocol !== "MODBUS_RTU" && protocol !== "LORAWAN").sort());
     expect(simulators.every((item: { type: string; status: string }) => item.type === "IRRIGATION_PUMP" && item.status === "OFFLINE")).toBe(true);
 
     const heartbeat = (body: unknown, headers: Record<string, string> = {}) => fetch(`${base}/api/v1/device/heartbeat`, {

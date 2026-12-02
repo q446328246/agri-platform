@@ -388,8 +388,8 @@ export class FieldGateway {
 
   /** 一台设备的连接复用；出错后由调用方丢弃重建 */
   private async context(device: Device): Promise<{ client: FieldClientLike; profile: FieldProfile }> {
-    if (!isPlcProtocol(device.protocol)) {
-      const binding = readModbusBinding(device.binding, device.type);
+    if (!isPlcProtocol(device.protocol) && device.protocol !== "LORAWAN") {
+      const binding = readModbusBinding(device.binding as ModbusBinding | null | undefined, device.type);
       const signature = JSON.stringify({ protocol: device.protocol, binding });
       const cached = this.clients.get(device.id);
       if (cached && this.clientSignatures.get(device.id) === signature) {
@@ -427,6 +427,7 @@ export class FieldGateway {
         },
       };
     }
+    if (device.protocol === "LORAWAN") throw new Error("LoRa 上行设备不经现场网关，请走 lora-uplink 上行链路");
     const config = readPlcConfig(device.protocol, device.plc, device.type, this.configCipher);
     const selected = getPlcProfile(device.protocol, config.profile);
     const signature = JSON.stringify({ protocol: device.protocol, config });

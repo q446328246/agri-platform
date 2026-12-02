@@ -17,15 +17,16 @@ import type { PlcProtocol } from "./plc-binding.js";
  */
 
 /** 接入协议：HTTP 沿用既有「设备等录回调」，MODBUS_TCP/MODBUS_RTU 由 iot-service 现场网关主动轮询下发
- *  （TCP 走网关 IP，RTU 走 RS-485 串口，共用一套寄存器剖面），MQTT 由设备订阅平台主题直连 */
-export const DEVICE_PROTOCOLS = ["HTTP", "MODBUS_TCP", "MQTT", "MODBUS_RTU", "PLC_MODBUS_TCP", "SIEMENS_S7", "MITSUBISHI_MC", "OPC_UA"] as const;
+ *  （TCP 走网关 IP，RTU 走 RS-485 串口，共用一套寄存器剖面），MQTT 由设备订阅平台主题直连，
+ *  LORAWAN 为 LoRaWAN 传感器上行（NS 集成 POST 到平台，按画像解码后落遥测） */
+export const DEVICE_PROTOCOLS = ["HTTP", "MODBUS_TCP", "MQTT", "MODBUS_RTU", "LORAWAN", "PLC_MODBUS_TCP", "SIEMENS_S7", "MITSUBISHI_MC", "OPC_UA"] as const;
 export type DeviceProtocol = (typeof DEVICE_PROTOCOLS)[number];
 export type PlcDeviceProtocol = Extract<DeviceProtocol, PlcProtocol>;
 
 /** 缺省协议：既有台账与存量行都是回调式接入，不因为本迁移改变行为 */
 export const DEFAULT_DEVICE_PROTOCOL: DeviceProtocol = "HTTP";
 
-export type DeviceConnectionKind = "NONE" | "MODBUS_TCP" | "MODBUS_RTU" | "MQTT" | "PLC";
+export type DeviceConnectionKind = "NONE" | "MODBUS_TCP" | "MODBUS_RTU" | "MQTT" | "LORAWAN" | "PLC";
 export type DeviceDriverRuntime = "DEVICE_CALLBACK" | "FIELD_GATEWAY" | "MQTT_BROKER" | "PLC_DRIVER";
 export type DeviceConnectionParameterType = "text" | "password" | "number" | "select" | "certificate";
 
@@ -65,9 +66,9 @@ export interface DeviceProtocolDriver {
  * 其余协议由平台侧网关主动连过去，必须给出地址与剖面。
  * 建档校验、错误文案与前端表单都问这一个函数，避免「后端要不要绑定」和「界面显示不显示绑定」各判一次。
  */
-/** 只有现场总线协议需要 Modbus 绑定；HTTP 回调与 MQTT 直连都不需要 */
+/** 只有现场总线协议需要 Modbus 绑定；HTTP 回调、MQTT 直连与 LoRa 上行（LoRa 画像存 binding_json 供上行解码定位设备）按各自口径 */
 export function protocolRequiresBinding(protocol: DeviceProtocol): boolean {
-  return protocol === "MODBUS_TCP" || protocol === "MODBUS_RTU";
+  return protocol === "MODBUS_TCP" || protocol === "MODBUS_RTU" || protocol === "LORAWAN";
 }
 
 export function fieldGatewayProtocols(): DeviceProtocol[] {
@@ -252,6 +253,19 @@ export const DEVICE_PROTOCOL_DRIVERS: Record<DeviceProtocol, DeviceProtocolDrive
       { key: "timeoutMs", label: "事务超时", input: "number", required: false, defaultValue: MODBUS_TCP_DEFAULT_TIMEOUT_MS, min: 100, max: 60000, step: 100, hint: "单次 Modbus 事务的等待毫秒数" },
     ],
   },
+  LORAWAN: {
+    id: "LORAWAN_UPLINK",
+    protocol: "LORAWAN",
+    label: "LoRaWAN 上行驱动",
+    description: "网络服务器以集成方式把 LoRa 传感器上行帧 POST 到平台，按画像解码后落遥测；join 事件点亮设备在线。",
+    connectionKind: "LORAWAN",
+    runtime: "DEVICE_CALLBACK",
+    parameters: [
+      { key: "devEui", label: "设备 EUI", input: "text", required: true, maxLength: 16, placeholder: "8 或 16 位十六进制，NS 上行帧定位本设备" },
+      { key: "profile", label: "解码画像", input: "select", required: false, defaultValue: "CAYENNE_LPP", options: [{ value: "CAYENNE_LPP", label: "Cayenne LPP（LoRa 农业传感器通用载荷）" }, { value: "RAW", label: "RAW（NS 已解码的 object 字段）" }] },
+      { key: "channelMap", label: "信道映射", input: "text", required: false, maxLength: 1024, placeholder: "JSON：{\"1\":{\"metric\":\"soilMoisture\",\"scale\":1,\"unit\":\"%\"}}；同信道多厂商口径不同时必须给", hint: "缺省按 Cayenne LPP 功能码内置口径：温度 0.1°C / 湿度 0.5% / 气压 0.1hPa；模拟与数字输入必须给信道映射" },
+    ],
+  },
   PLC_MODBUS_TCP: {
     id: "PLC_MODBUS_TCP_GATEWAY",
     protocol: "PLC_MODBUS_TCP",
@@ -308,6 +322,7 @@ export const DEVICE_PROTOCOL_LABELS: Record<DeviceProtocol, string> = {
   MODBUS_TCP: "现场总线 Modbus TCP（平台主动轮询）",
   MQTT: "MQTT 直连（设备订阅平台主题）",
   MODBUS_RTU: "现场总线 Modbus RTU（RS-485 串口，平台主动轮询）",
+  LORAWAN: "LoRaWAN 上行（NS 集成推送，平台被动接收）",
   PLC_MODBUS_TCP: "PLC over Modbus TCP",
   SIEMENS_S7: "西门子 S7comm",
   MITSUBISHI_MC: "三菱 MC Protocol",
