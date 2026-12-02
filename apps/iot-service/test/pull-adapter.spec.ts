@@ -1,3 +1,7 @@
+import { mkdtemp, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+
 import { describe, expect, it, vi } from "vitest";
 
 import { createPullAdapter, extractArray, mapItem, parsePullSources } from "../src/pull-adapter.js";
@@ -161,6 +165,55 @@ describe("createPullAdapter 断网续传（边缘本地缓存）", () => {
     await adapter.flush();
     // 首次 5xx 那次用的是原始点（无 recordedAt），补传那次才带冻结时间
     expect(reports.at(-1)!.body).toMatchObject({ recordedAt: "2026-12-01T05:00:00.000Z" });
+  });
+
+  it("进程重启后从磁盘恢复缓存并补传，发送成功后持久移除", async () => {
+    const directory = await mkdtemp(path.join(os.tmpdir(), "agri-pull-spool-"));
+    const filePath = path.join(directory, "spool.json");
+    try {
+      const firstFetch = stagedFetch([
+        { json: [{ metric: "soilMoisture", value: 31, deviceNo: "VENDOR-1", recordedAt: "2026-12-01T04:00:00Z" }] },
+        { throw: true },
+      ]);
+      const firstProcess = createPullAdapter({
+        ...baseOptions,
+        sources: [{ name: "v", url: "http://vendor.test/x", intervalMs: 60000 }],
+        fetchImpl: firstFetch.impl,
+        spool: { filePath, capacity: 10 },
+      });
+      await firstProcess.pullOnce();
+      expect(firstProcess.spoolSize()).toBe(1);
+      await firstProcess.stop();
+
+      const recoveryFetch = stagedFetch([{ status: 200 }]);
+      const restartedProcess = createPullAdapter({
+        ...baseOptions,
+        sources: [],
+        fetchImpl: recoveryFetch.impl,
+        spool: { filePath, capacity: 10 },
+      });
+      expect(restartedProcess.spoolSize()).toBe(1);
+      expect(await restartedProcess.flush()).toBe(1);
+      expect(restartedProcess.spoolSize()).toBe(0);
+      expect(recoveryFetch.reports[0]?.body).toMatchObject({
+        deviceId: "device-abc",
+        metric: "soilMoisture",
+        value: 31,
+        recordedAt: "2026-12-01T04:00:00Z",
+      });
+      await restartedProcess.stop();
+
+      const nextRestart = createPullAdapter({
+        ...baseOptions,
+        sources: [],
+        fetchImpl: recoveryFetch.impl,
+        spool: { filePath, capacity: 10 },
+      });
+      expect(nextRestart.spoolSize()).toBe(0);
+      await nextRestart.stop();
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
   });
 
   it("4xx 永久拒绝的点不进缓存，避免脏数据反复重试占满缓存", async () => {

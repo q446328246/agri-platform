@@ -135,6 +135,8 @@ services:
       - ./emqx/certs/ca.crt:/run/secrets/mqtt-ca.crt:ro
       # 备份产物落到宿主机仓库根的 backups/，容器重建不丢
       - ../backups:/app/backups
+      # HTTP 拉取断网缓存独立持久化，app 换装/重启后恢复补传
+      - iot-pull-spool:/app/data
     depends_on:
       postgres:
         condition: service_healthy
@@ -197,3 +199,4 @@ volumes:
   agri-postgres:
   agri-minio:
   agri-emqx:
+  iot-pull-spool:

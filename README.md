@@ -326,10 +326,11 @@ agri-platform-nodejs-scaffold/
   订阅 `agri/{租户}/{设备号}/telemetry|receipt`，另订 `.../presence` 收遗嘱上下线）；③ 现场 Modbus/PLC 由网关主动下发
   （`FIELD_GATEWAY_ENABLED=1`）；④ **第三方平台 HTTP 定时拉取**（`IOT_PULL_ENABLED=1`，`pull-adapter.ts`
   按 `IOT_PULL_SOURCES` 配置的 URL/周期/字段映射定时拉厂商数据，归一后走同一条遥测 report 契约）。
-  **断网续传（边缘本地缓存）**：拉取转发遇网络中断或 5xx 时，点按采集时间戳冻结进进程内缓存
-  （`IOT_PULL_SPOOL_CAPACITY` 容量，默认 5000，0 关闭；缺 `recordedAt` 的补冻结采集时刻），
-  每 5 秒定时补传、恢复后按 FIFO 回放；遥测落库按 `(deviceId, metric, depthCm, recordedAt)` 幂等去重，
-  补传重复不多记，4xx 永久拒绝的脏点不入缓存。
+  **断网续传（边缘本地缓存）**：拉取到的点先按采集时间戳冻结进本地队列（缺 `recordedAt` 的补冻结采集时刻），
+  链路通了再 FIFO 投递；遥测落库按 `(deviceId, metric, depthCm, recordedAt)` 幂等去重，
+  投递重复不多记，4xx 永久拒绝的脏点直接丢弃。队列默认落磁盘
+  （`IOT_PULL_SPOOL_PATH`，缺省 `/app/data/iot-pull-spool.json`，Compose 已挂独立 named volume，容器换装后仍可恢复），
+  容量 `IOT_PULL_SPOOL_CAPACITY` 默认 5000、0 = 不缓冲直接投递；快照写失败或文件损坏时降级内存队列并告警，不阻断服务启动。
   **在线状态由上报驱动**：真实设备经 MQTT 上报或拉取命中即 `markActive` 点亮 ONLINE，掉线由「遗嘱 + 离线扫描」双兜底
   （`DEVICE_OFFLINE_SWEEP_INTERVAL_MS` 扫描周期，`DEVICE_OFFLINE_DEFAULT_MS`/`DEVICE_OFFLINE_BATTERY_MS` 分档阈值，
   电池类默认 180 分钟）。**多报警字**：Modbus 设备在 `binding.alarmWord={point,bits}` 时读离散输入按位异或上报变化位；

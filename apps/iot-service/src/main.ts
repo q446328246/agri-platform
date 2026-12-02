@@ -151,6 +151,7 @@ async function bootstrap(): Promise<void> {
   }
   if (pullSources.length > 0) {
     const tenantId = process.env.TENANT_ID?.trim() || DEFAULT_TENANT;
+    const configuredSpoolCapacity = Number(process.env.IOT_PULL_SPOOL_CAPACITY ?? 5000);
     pullAdapter = createPullAdapter({
       sources: pullSources,
       telemetryUrl: process.env.TELEMETRY_SERVICE_URL ?? 'http://127.0.0.1:3004',
@@ -158,8 +159,11 @@ async function bootstrap(): Promise<void> {
       ...(process.env.DEVICE_CALLBACK_TOKEN ? { deviceToken: process.env.DEVICE_CALLBACK_TOKEN } : {}),
       resolveDeviceId: async (deviceNo) => (await devices.findByDeviceNo(tenantId, deviceNo))?.id ?? null,
       onDeviceActivity: async (deviceId) => { await devices.markActive(tenantId, deviceId, new Date().toISOString()); },
-      // 断网续传：上报失败的点进边缘本地缓存，恢复后补传；容量可由 IOT_PULL_SPOOL_CAPACITY 调整，0 关闭
-      spool: { capacity: Number(process.env.IOT_PULL_SPOOL_CAPACITY ?? 5000) },
+      // 磁盘持久缓存：Compose 将 /app/data 挂到独立 named volume，容器换装后仍可恢复
+      spool: {
+        capacity: Number.isInteger(configuredSpoolCapacity) && configuredSpoolCapacity >= 0 ? configuredSpoolCapacity : 5000,
+        filePath: process.env.IOT_PULL_SPOOL_PATH ?? '/app/data/iot-pull-spool.json',
+      },
     });
     pullAdapter.start();
     console.log(`iot-service 拉取接入已启动：${pullSources.length} 个源`);

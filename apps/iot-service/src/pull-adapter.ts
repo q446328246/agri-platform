@@ -1,3 +1,6 @@
+import type { PullSpool } from "./pull-spool.js";
+import { FilePullSpool, MemoryPullSpool } from "./pull-spool.js";
+
 /**
  * 第三方 IoT 平台「HTTP 定时拉取」接入适配器。
  *
@@ -57,8 +60,8 @@ export interface PullAdapterOptions {
   fetchImpl?: typeof fetch;
   logger?: PullAdapterLogger;
   now?: () => number;
-  /** 边缘本地缓存（断网续传）：上报失败的点按冻结时间戳暂存，恢复后补传；capacity 缺省 5000，0 关闭 */
-  spool?: { capacity?: number };
+  /** 持久缓存文件路径；未指定时仅使用内存（便于测试），capacity 缺省 5000，0 关闭 */
+  spool?: { capacity?: number; filePath?: string };
 }
 
 export interface PullAdapter {
@@ -127,10 +130,18 @@ export function createPullAdapter(options: PullAdapterOptions): PullAdapter {
   const timers: Array<ReturnType<typeof setInterval>> = [];
   let stopping = false;
   const active = new Set<Promise<unknown>>();
-  // 边缘本地缓存：上报失败（网络不可达或 5xx）的点按冻结时间戳暂存，恢复后补传。
-  // 遥测按 (deviceId, metric, depthCm, recordedAt) 幂等去重，补传重复不会多记一笔。
   const spoolCapacity = Math.max(0, options.spool?.capacity ?? 5000);
-  const spool: Array<{ point: PullPoint; deviceId: string }> = [];
+  let spool: PullSpool;
+  try {
+    spool = options.spool?.filePath
+      ? new FilePullSpool(options.spool.filePath, spoolCapacity)
+      : new MemoryPullSpool(spoolCapacity);
+  } catch (error) {
+    // 缓存文件损坏或目录不可写时降级内存队列：拉取接入不该阻断服务启动，且内存队列仍能扛本轮断网
+    logger.warn("边缘缓存文件不可用，回退内存队列", { error: error instanceof Error ? error.message : String(error) });
+    spool = new MemoryPullSpool(spoolCapacity);
+  }
+  let flushing: Promise<number> | undefined;
 
   const headers = (extra?: Record<string, string>): Record<string, string> => ({
     "content-type": "application/json",
@@ -172,13 +183,15 @@ export function createPullAdapter(options: PullAdapterOptions): PullAdapter {
     return point.recordedAt !== undefined ? point : { ...point, recordedAt: new Date(now()).toISOString() };
   }
 
-  function enqueue(point: PullPoint, deviceId: string): void {
-    if (spoolCapacity === 0) return;
-    spool.push({ point: freeze(point), deviceId });
-    // 满仓淘汰最旧的点：边缘缓存优先保最近数据，被淘汰的记一条告警便于察觉断网过久
-    while (spool.length > spoolCapacity) {
-      const dropped = spool.shift();
-      logger.warn("边缘缓存已满，淘汰最旧点", { deviceId: dropped?.deviceId, metric: dropped?.point.metric });
+  function enqueue(entries: Array<{ point: PullPoint; deviceId: string }>): void {
+    try {
+      const dropped = spool.enqueue(entries.map(({ point, deviceId }) => ({ point: freeze(point), deviceId })));
+      if (dropped > 0) {
+        logger.warn("边缘缓存已满，淘汰最旧点", { dropped, pending: spool.size });
+      }
+    } catch (error) {
+      // 快照写失败时保留队列表征丢失风险：降级告警而非中断本轮拉取
+      logger.warn("边缘缓存暂存写入失败", { error: error instanceof Error ? error.message : String(error) });
     }
   }
 
@@ -205,24 +218,27 @@ export function createPullAdapter(options: PullAdapterOptions): PullAdapter {
       logger.warn("拉取源请求失败", { source: source.name, error: error instanceof Error ? error.message : String(error) });
       return 0;
     }
-    const items = extractArray(payload, source.extract);
-    let forwarded = 0;
-    for (const raw of items) {
+    const queued: Array<{ point: PullPoint; deviceId: string }> = [];
+    for (const raw of extractArray(payload, source.extract)) {
       const point = mapItem(raw, source.mapping);
       if (!point) continue;
       let deviceId = point.deviceId ?? null;
       if (!deviceId && point.deviceNo) deviceId = await options.resolveDeviceId(point.deviceNo).catch(() => null);
       if (!deviceId) { logger.warn("拉取点未匹配到台账设备，已跳过", { source: source.name, deviceNo: point.deviceNo }); continue; }
-      try {
-        const result = await forwardPoint(point, deviceId);
-        if (result === "sent") forwarded += 1;
-        else if (result === "retry") enqueue(point, deviceId);
-      } catch (error) {
-        // 自身逻辑异常（非网络）不缓存，避免坏点占满缓存
-        logger.warn("拉取点上报遥测失败", { source: source.name, error: error instanceof Error ? error.message : String(error) });
-      }
+      queued.push({ point, deviceId });
     }
-    if (spool.length > 0) logger.info("遥测暂存待补传", { source: source.name, pending: spool.length });
+    if (spoolCapacity === 0) return deliverDirectly(queued);
+    enqueue(queued);
+    if (spool.size > 0) logger.info("遥测已暂存待投递", { source: source.name, pending: spool.size });
+    return flush();
+  }
+
+  /** 零容量即不缓冲：直接在线投递，失败即丢（与启用前的行为一致） */
+  async function deliverDirectly(queued: Array<{ point: PullPoint; deviceId: string }>): Promise<number> {
+    let forwarded = 0;
+    for (const { point, deviceId } of queued) {
+      if ((await forwardPoint(point, deviceId)) === "sent") forwarded += 1;
+    }
     return forwarded;
   }
 
@@ -232,18 +248,34 @@ export function createPullAdapter(options: PullAdapterOptions): PullAdapter {
     return total;
   }
 
-  /** 按 FIFO 补传缓存点：遇永久拒绝丢弃、遇中断保留其余待下轮，保持时序不跳点 */
-  async function flush(): Promise<number> {
-    let sent = 0;
-    while (spool.length > 0 && !stopping) {
-      const head = spool[0]!;
-      const result = await forwardPoint(head.point, head.deviceId);
-      if (result === "sent") { spool.shift(); sent += 1; continue; }
-      if (result === "drop") { spool.shift(); continue; }
-      break;
+  function rememberQueueState(): void {
+    try {
+      spool.persist();
+    } catch (error) {
+      // 队列已从内存移除但快照写失败：最坏是下轮重发一个点，遥测幂等去重兜底
+      logger.warn("边缘缓存快照写入失败", { error: error instanceof Error ? error.message : String(error) });
     }
-    if (sent > 0) logger.info("边缘缓存补传完成", { sent, pending: spool.length });
+  }
+
+  /** 按 FIFO 补传缓存点：成功或永久拒绝后持久移除队头，网络/5xx 保留等待下轮 */
+  async function flushQueue(): Promise<number> {
+    let sent = 0;
+    while (spool.size > 0 && !stopping) {
+      const head = spool.peek()!;
+      const result = await forwardPoint(head.point, head.deviceId);
+      if (result === "retry") break;
+      spool.removeHead();
+      rememberQueueState();
+      if (result === "sent") sent += 1;
+    }
+    if (sent > 0) logger.info("边缘缓存补传完成", { sent, pending: spool.size });
     return sent;
+  }
+
+  function flush(): Promise<number> {
+    if (flushing) return flushing;
+    flushing = flushQueue().finally(() => { flushing = undefined; });
+    return flushing;
   }
 
   return {
@@ -283,7 +315,7 @@ export function createPullAdapter(options: PullAdapterOptions): PullAdapter {
     },
     pullOnce,
     flush,
-    spoolSize: () => spool.length,
+    spoolSize: () => spool.size,
   };
 }
 
