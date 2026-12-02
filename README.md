@@ -60,6 +60,8 @@ pnpm --filter @agri/web dev
 | `pnpm smoke:demo` | 逐页校验演示数据（地块/四情/设备/任务/指令/处方/视频/消息/核算/溯源/系统管理），同样默认 `https://localhost` |
 | `pnpm smoke:filters` | 逐服务校验各页面查询条的筛选参数真实生效（枚举/关键词/时间区间/分页/汇总联动），默认 `https://localhost` |
 | `pnpm smoke:weather` | 气象服务冒烟：五日预报、预警、逐小时、实时气象站、农事建议、历史曲线、决策联动降雨概率来源校验，默认 `https://localhost` |
+| `pnpm perf:devices` | 自拉起遥测服务：5000 台虚拟设备并发经回调通道上报（默认 100 并发 / 20s），`--concurrency/--duration/--devices` 可调；数据按 `P-PERF-%` 前缀清理 |
+| `pnpm perf:users` | 自拉起 auth/platform/gateway/iot：500 个压测账号并发登录 + 带 token 打网关只读接口（默认 100 并发 / 20s），`--concurrency/--duration/--users` 可调；`--out` 落 JSON 报告 |
 | `pnpm init:minio` | 创建 S3/MinIO bucket |
 | `pnpm health:infra` | 检查 PostgreSQL 和 MinIO |
 | `pnpm db:migrate` | 使用 `DB_URL` 执行 PostgreSQL 初始化迁移 |

@@ -41,6 +41,8 @@
     "smoke:demo": "node scripts/smoke-demo-data.mjs",
     "smoke:filters": "node scripts/smoke-filters.mjs",
     "smoke:weather": "node scripts/smoke-weather.mjs",
+    "perf:devices": "pnpm run build && node scripts/perf-load.mjs --scenario=devices",
+    "perf:users": "pnpm run build && node scripts/perf-load.mjs --scenario=users",
     "seed:test-plots": "pnpm run build && node scripts/seed-test-plots.mjs",
     "backup:system": "node scripts/backup-system.mjs",
     "restore:system": "node scripts/restore-system.mjs"
