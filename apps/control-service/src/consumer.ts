@@ -114,19 +114,21 @@ const DEVICES_BY_COMMAND: Record<string, readonly string[]> = {
  * 处方明细 → 现场执行分区。
  *
  * 分摊口径（D2 规则 A）：多明细逐明细建分区，分区面积取各自网格台账面积——
- * 明细自带 `areaMu` 时直接使用；明细 `gridCode` 即地块时回落用事件带出的地块台账面积；
- * 网格非地块且不带面积时不猜，显式标成待人工确认，让台账与网关回执都说得清为什么没执行。
+ * 明细自带 `areaMu` 时直接使用；明细 `gridCode` 即地块或未给网格时，缺面积回落
+ * 事件带出的地块台账面积，再缺则向 plot-service 取台账面积（面积齐全即可自动执行，
+ * 取不到才拦成待人工确认）；网格非地块且无面积时不猜。
  *
  * 包络口径按设备动作推断：
  * - 灌溉处方：灌水定额取明细用量（毫米）；
  * - 施肥处方（水肥一体，D1 同源）：灌水定额取明细 `targetMm`，用量（千克/亩）不参与阀门时长；
  *   缺定额或缺面积都推不出包络，保持拦截不猜。
  */
-function prescriptionExecution(
+async function prescriptionExecution(
   payload: PrescriptionIssuedPayload,
   items: PrescriptionIssuedPayload["items"],
   plotCode: string,
-): { areaMu?: number; zones?: IrrigationZone[]; envelopeBlocked?: string } {
+  fetchPlotArea?: (plotCode: string) => Promise<number | undefined>,
+): Promise<{ areaMu?: number; zones?: IrrigationZone[]; envelopeBlocked?: string }> {
   const areaMu = isNonNegativeNumber(payload.areaMu) && payload.areaMu > 0 ? payload.areaMu : undefined;
   const area = areaMu === undefined ? {} : { areaMu };
   const quotaOf = (item: PrescriptionIssuedPayload["items"][number]): number | undefined =>
@@ -137,7 +139,12 @@ function prescriptionExecution(
     const item = items[index]!;
     const gridCode = item.gridCode?.trim() || plotCode;
     const itemArea = isNonNegativeNumber(item.areaMu) && item.areaMu > 0 ? item.areaMu : undefined;
-    const zoneArea = itemArea ?? (gridCode === plotCode ? areaMu : undefined);
+    let zoneArea = itemArea ?? (gridCode === plotCode ? areaMu : undefined);
+    // 地块级明细（gridCode 即地块）：台账缺测时向 plot-service 取面积，取到即自动执行
+    if (zoneArea === undefined && gridCode === plotCode && fetchPlotArea) {
+      const ledgerArea = await fetchPlotArea(plotCode).catch(() => undefined);
+      if (isNonNegativeNumber(ledgerArea) && ledgerArea > 0) zoneArea = ledgerArea;
+    }
     if (zoneArea === undefined) {
       return { ...area, envelopeBlocked: `处方第 ${index + 1} 条明细（网格 ${gridCode}）没有台账面积，无法现算计划水量与阀门开启时长，需人工确认后下发` };
     }
@@ -163,6 +170,11 @@ export class ControlCommandConsumer {
     private readonly resolveDevices?: (plotCode: string, commandType: ControlCommandType, tenantId: string) => Promise<Array<{ id: string }>>,
     /** 自动指令跳过建单的原因回调（如地块没有可执行设备），缺省静默 */
     private readonly onSkip?: (reason: string) => void,
+    /**
+     * 地块台账面积解析：处方/越限事件缺面积时向 plot-service 取面积，
+     * 取到即自动执行、取不到才拦成待人工确认（宁缺勿造，不猜面积）。
+     */
+    private readonly fetchPlotArea?: (plotCode: string) => Promise<number | undefined>,
   ) {}
 
   /** 解析目标设备；事件租户必须透传给 IoT 查询，不能沿用进程默认租户 */
@@ -187,10 +199,14 @@ export class ControlCommandConsumer {
     if (!isNonNegativeNumber(payload.value) || !isNonNegativeNumber(payload.threshold) || payload.value >= payload.threshold) {
       throw new Error("自动补灌越限事件数值非法");
     }
-    // 补灌定额走确认口径（D3 口径一：固定补灌量）；事件带出地块台账面积时直接生成执行包络，
-    // 面积缺测不猜，保持 envelopeBlocked 交人工确认。
+    // 补灌定额走确认口径（D3 口径一：固定补灌量）；事件带出地块台账面积时直接生成执行包络；
+    // 面积缺测时向 plot-service 取台账面积，取到即自动补灌，取不到保持 envelopeBlocked 交人工确认。
     const quotaMm = this.supplementIrrigationMm;
-    const areaMu = isNonNegativeNumber(payload.areaMu) && payload.areaMu > 0 ? payload.areaMu : undefined;
+    let areaMu = isNonNegativeNumber(payload.areaMu) && payload.areaMu > 0 ? payload.areaMu : undefined;
+    if (areaMu === undefined && this.fetchPlotArea) {
+      const ledgerArea = await this.fetchPlotArea(payload.parcelId.trim()).catch(() => undefined);
+      if (isNonNegativeNumber(ledgerArea) && ledgerArea > 0) areaMu = ledgerArea;
+    }
     const zones = areaMu === undefined
       ? undefined
       : [{ zoneCode: payload.gridCode?.trim() || payload.parcelId.trim(), areaMu, targetMm: quotaMm }];
@@ -274,7 +290,7 @@ export class ControlCommandConsumer {
     if (consumedAtMs > windowEndMs) throw new Error("处方执行时间窗已过期，不能生成自动指令");
     const scheduledAt = new Date(scheduledAtMs).toISOString();
     const createdAt = new Date(consumedAtMs).toISOString();
-    const execution = prescriptionExecution(payload, items, plotCode);
+    const execution = await prescriptionExecution(payload, items, plotCode, this.fetchPlotArea);
     const devices = await this.devicesFor(type, plotCode, event.tenantId);
     if (devices.length === 0) {
       this.onSkip?.(`地块 ${plotCode} 没有可执行${PLAN_LABELS[payload.planType]}的水肥设备，处方指令不建单`);
@@ -318,6 +334,11 @@ export interface ControlConsumerOptions {
   resolveDevices?: (plotCode: string, commandType: ControlCommandType, tenantId: string) => Promise<Array<{ id: string }>>;
   /** 自动指令跳过建单的原因回调（如地块没有可执行设备），缺省静默 */
   onSkip?: (reason: string) => void;
+  /**
+   * 地块台账面积解析：处方/越限事件缺面积时向 plot-service 取面积，
+   * 取到即自动执行、取不到才拦成待人工确认（宁缺勿造，不猜面积）。
+   */
+  fetchPlotArea?: (plotCode: string) => Promise<number | undefined>;
   /** 处理失败回调，缺省静默由下一轮重试 */
   onError?: (topic: string, eventId: string, error: Error, attempt: number) => void;
 }
@@ -345,6 +366,7 @@ export function createControlEventConsumer(
     options.supplementIrrigationMm ?? DEFAULT_SUPPLEMENT_IRRIGATION_MM,
     options.resolveDevices,
     options.onSkip,
+    options.fetchPlotArea,
   );
   const registrations = buildHandlers(handler);
   for (const registration of registrations) {

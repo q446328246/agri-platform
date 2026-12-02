@@ -30,6 +30,24 @@ const DEVICES_BY_COMMAND: Record<string, readonly string[]> = {
   FERTILIZATION: ["FERTILIZER_VALVE"],
 };
 
+/** 地块台账面积解析：处方/越限事件缺面积时向 plot-service 取面积；取不到返回缺测，自动指令不猜 */
+function createPlotAreaFetcher(plotUrl: string): (plotCode: string) => Promise<number | undefined> {
+  return async (plotCode) => {
+    try {
+      const response = await fetch(`${plotUrl}/api/v1/plots/${encodeURIComponent(plotCode)}`, {
+        headers: SERVICE_IDENTITY,
+        signal: AbortSignal.timeout(2000),
+      });
+      if (!response.ok) return undefined;
+      const payload = await response.json() as { data?: { areaMu?: unknown } };
+      const area = Number(payload.data?.areaMu);
+      return Number.isFinite(area) && area > 0 ? area : undefined;
+    } catch {
+      return undefined;
+    }
+  };
+}
+
 /**
  * 自动指令目标设备解析：按地块向 iot-service 设备台账取可执行的真实水肥设备。
  * 自动指令必须落到台账设备——auto-* 伪设备没有领取方，指令会永远停在 QUEUED。
@@ -109,6 +127,8 @@ async function bootstrap(): Promise<void> {
     supplementIrrigationMm: parseEnvNumber(process.env.AUTO_SUPPLEMENT_IRRIGATION_MM, 15),
     // 自动指令解析真实水肥设备逐台建单，不再产生无领取方的 auto-* 伪设备指令
     resolveDevices: createDeviceResolver(process.env.IOT_SERVICE_URL ?? "http://127.0.0.1:3003", tenantId),
+    // 处方/越限事件缺面积时向地块台账兜底取面积：取到即自动执行，取不到拦成待人工确认
+    fetchPlotArea: createPlotAreaFetcher(process.env.PLOT_SERVICE_URL ?? "http://127.0.0.1:3002"),
     onSkip: (reason) => console.warn(`[control-service] 自动指令未建单：${reason}`),
     onError: (topic, eventId, error, attempt) => {
       console.error(`[control-service] 事件处理失败 topic=${topic} eventId=${eventId} attempt=${attempt}`, error.message);

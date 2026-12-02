@@ -14,7 +14,10 @@ import { InMemoryControlCommandRepository } from "../src/control.repository.js";
 
 const TENANT = "tenant-demo";
 
-function setup(resolveDevices?: (plotCode: string, commandType: string, tenantId: string) => Promise<Array<{ id: string }>>) {
+function setup(
+  resolveDevices?: (plotCode: string, commandType: string, tenantId: string) => Promise<Array<{ id: string }>>,
+  fetchPlotArea?: (plotCode: string) => Promise<number | undefined>,
+) {
   const store = new InMemoryEventLogStore();
   const commands = new InMemoryControlCommandRepository();
   const publisher = new EventLogPublisher(store, { tenantId: TENANT, traceId: "telemetry", producer: "telemetry" });
@@ -23,6 +26,7 @@ function setup(resolveDevices?: (plotCode: string, commandType: string, tenantId
   const { dispatcher, consumer } = createControlEventConsumer(commands, store, {
     pollIntervalMs: 20,
     ...(resolveDevices ? { resolveDevices } : {}),
+    ...(fetchPlotArea ? { fetchPlotArea } : {}),
     onSkip: (reason) => skipped.push(reason),
     onError: (_topic, _eventId, error) => errors.push(error.message),
   });
@@ -162,5 +166,54 @@ describe("控制指令事件消费", () => {
     expect(event).toBeDefined();
     await dispatcher.dispatch(event!);
     expect(commands.all()).toHaveLength(1);
+  });
+
+  it("处方缺面积但台账能取到时自动执行：取到的面积生成执行分区，不留人工确认", async () => {
+    const { commands, publisher, consumer } = setup(
+      async () => [{ id: "device-irri-001" }],
+      async (plotCode) => (plotCode === "P-1" ? 12.5 : undefined),
+    );
+    await publisher.publish(EventTopic.DecisionPrescriptionIssued, prescription);
+    await consumer.pollOnce();
+
+    expect(commands.all()).toHaveLength(1);
+    const command = commands.all()[0]!;
+    expect(command.parameters.zones).toEqual([{ zoneCode: "P-1", areaMu: 12.5, targetMm: 18 }]);
+    expect(command.parameters.envelopeBlocked).toBeUndefined();
+  });
+
+  it("地形台账取不到面积时仍拦成待人工确认，不猜面积", async () => {
+    const { commands, publisher, consumer } = setup(async () => [{ id: "device-irri-001" }], async () => undefined);
+    await publisher.publish(EventTopic.DecisionPrescriptionIssued, prescription);
+    await consumer.pollOnce();
+
+    expect(commands.all()).toHaveLength(1);
+    expect(commands.all()[0]!.parameters.envelopeBlocked).toContain("没有台账面积");
+    expect(commands.all()[0]!.parameters.zones).toBeUndefined();
+  });
+
+  it("地块台账查询异常按缺测处理，处方拦截而不是崩溃", async () => {
+    const { commands, publisher, consumer, errors } = setup(async () => [{ id: "device-irri-001" }], async () => {
+      throw new Error("plot-service 不可达");
+    });
+    await publisher.publish(EventTopic.DecisionPrescriptionIssued, prescription);
+    await consumer.pollOnce();
+
+    expect(commands.all()).toHaveLength(1);
+    expect(commands.all()[0]!.parameters.envelopeBlocked).toContain("没有台账面积");
+    expect(errors).toHaveLength(0); // 面积缺测是业务拦截，不是消费失败
+  });
+
+  it("越限补灌缺面积时向台账取面积：取到即自动补灌，取不到拦截", async () => {
+    const { commands, publisher, consumer } = setup(
+      async () => [{ id: "device-valve-001" }],
+      async () => 8.75,
+    );
+    await publisher.publish(EventTopic.TelemetryThresholdBreached, threshold);
+    await consumer.pollOnce();
+
+    expect(commands.all()).toHaveLength(1);
+    expect(commands.all()[0]!.parameters.zones).toEqual([{ zoneCode: "P-1", areaMu: 8.75, targetMm: 15 }]);
+    expect(commands.all()[0]!.parameters.envelopeBlocked).toBeUndefined();
   });
 });
