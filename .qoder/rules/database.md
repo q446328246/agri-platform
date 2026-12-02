@@ -5,7 +5,7 @@ glob: infra/postgres/**/*.sql
 
 # 数据库迁移与 Schema 规范
 
-适用于 `infra/postgres/migrations/` 下的 SQL 文件（当前编号已至 094，新增从 095 继续）。
+适用于 `infra/postgres/migrations/` 下的 SQL 文件（当前编号已至 095，新增从 096 继续）。
 
 ## 迁移文件纪律
 

@@ -1,4 +1,5 @@
 import type { DeviceType } from "./device.repository.js";
+import { MODBUS_RTU_DEFAULT_BAUD_RATE, MODBUS_RTU_DEFAULT_DATA_BITS, MODBUS_RTU_DEFAULT_PARITY, MODBUS_RTU_DEFAULT_STOP_BITS, type Parity } from "./modbus-rtu.js";
 import { MODBUS_TCP_DEFAULT_PORT, MODBUS_TCP_DEFAULT_TIMEOUT_MS } from "./modbus-tcp.js";
 import { plcProfiles } from "./plc-binding.js";
 import type { PlcProtocol } from "./plc-binding.js";
@@ -15,16 +16,16 @@ import type { PlcProtocol } from "./plc-binding.js";
  * 网关按 key 取用。不同厂家的点位对不上时新增一个剖面 key，而不是在业务代码里散写地址常量。
  */
 
-/** 接入协议：HTTP 沿用既有「设备等录回调」，MODBUS_TCP 由 iot-service 现场网关主动轮询下发，
- *  MQTT 由设备订阅平台主题直连（遥测上报与指令下发同链路，B2 拖拉机等设备走此协议） */
-export const DEVICE_PROTOCOLS = ["HTTP", "MODBUS_TCP", "MQTT", "PLC_MODBUS_TCP", "SIEMENS_S7", "MITSUBISHI_MC", "OPC_UA"] as const;
+/** 接入协议：HTTP 沿用既有「设备等录回调」，MODBUS_TCP/MODBUS_RTU 由 iot-service 现场网关主动轮询下发
+ *  （TCP 走网关 IP，RTU 走 RS-485 串口，共用一套寄存器剖面），MQTT 由设备订阅平台主题直连 */
+export const DEVICE_PROTOCOLS = ["HTTP", "MODBUS_TCP", "MQTT", "MODBUS_RTU", "PLC_MODBUS_TCP", "SIEMENS_S7", "MITSUBISHI_MC", "OPC_UA"] as const;
 export type DeviceProtocol = (typeof DEVICE_PROTOCOLS)[number];
 export type PlcDeviceProtocol = Extract<DeviceProtocol, PlcProtocol>;
 
 /** 缺省协议：既有台账与存量行都是回调式接入，不因为本迁移改变行为 */
 export const DEFAULT_DEVICE_PROTOCOL: DeviceProtocol = "HTTP";
 
-export type DeviceConnectionKind = "NONE" | "MODBUS_TCP" | "MQTT" | "PLC";
+export type DeviceConnectionKind = "NONE" | "MODBUS_TCP" | "MODBUS_RTU" | "MQTT" | "PLC";
 export type DeviceDriverRuntime = "DEVICE_CALLBACK" | "FIELD_GATEWAY" | "MQTT_BROKER" | "PLC_DRIVER";
 export type DeviceConnectionParameterType = "text" | "password" | "number" | "select" | "certificate";
 
@@ -66,7 +67,7 @@ export interface DeviceProtocolDriver {
  */
 /** 只有现场总线协议需要 Modbus 绑定；HTTP 回调与 MQTT 直连都不需要 */
 export function protocolRequiresBinding(protocol: DeviceProtocol): boolean {
-  return protocol === "MODBUS_TCP";
+  return protocol === "MODBUS_TCP" || protocol === "MODBUS_RTU";
 }
 
 export function fieldGatewayProtocols(): DeviceProtocol[] {
@@ -233,6 +234,24 @@ export const DEVICE_PROTOCOL_DRIVERS: Record<DeviceProtocol, DeviceProtocolDrive
       { key: "caCertificate", label: "CA 证书", input: "certificate", required: false, requiredWhen: { key: "brokerUrl", startsWith: "mqtts://" }, hint: "mqtts 连接必填；已配置证书支持下载" },
     ],
   },
+  MODBUS_RTU: {
+    id: "MODBUS_RTU_GATEWAY",
+    protocol: "MODBUS_RTU",
+    label: "Modbus RTU 现场网关驱动",
+    description: "平台侧网关直连设备 RS-485 串口，按寄存器剖面主动轮询与下发；与 TCP 版共用剖面与指令状态机。",
+    connectionKind: "MODBUS_RTU",
+    runtime: "FIELD_GATEWAY",
+    parameters: [
+      { key: "serialPort", label: "串口设备路径", input: "text", required: true, maxLength: 255, placeholder: "如 /dev/ttyUSB0（Linux）或 COM3（Windows）" },
+      { key: "baudRate", label: "波特率", input: "select", required: false, defaultValue: MODBUS_RTU_DEFAULT_BAUD_RATE, options: [1200, 2400, 4800, 9600, 19200, 38400, 57600, 115200].map((value) => ({ value: String(value), label: String(value) })) },
+      { key: "dataBits", label: "数据位", input: "select", required: false, defaultValue: MODBUS_RTU_DEFAULT_DATA_BITS, options: [5, 6, 7, 8].map((value) => ({ value: String(value), label: `${value} 位` })) },
+      { key: "parity", label: "校验位", input: "select", required: false, defaultValue: MODBUS_RTU_DEFAULT_PARITY, options: [{ value: "none", label: "无校验" }, { value: "even", label: "偶校验" }, { value: "odd", label: "奇校验" }] },
+      { key: "stopBits", label: "停止位", input: "select", required: false, defaultValue: MODBUS_RTU_DEFAULT_STOP_BITS, options: [{ value: "1", label: "1 位" }, { value: "2", label: "2 位" }] },
+      { key: "unitId", label: "单元标识", input: "number", required: false, defaultValue: MODBUS_DEFAULT_UNIT_ID, min: 0, max: 255, step: 1, hint: "RS-485 总线上挂多台设备时逐台不同；0 为广播只写不读" },
+      { key: "profile", label: "寄存器剖面", input: "select", required: true, options: MODBUS_PROFILE_KEYS.map((key) => ({ value: key, label: MODBUS_PROFILES[key]!.label })) },
+      { key: "timeoutMs", label: "事务超时", input: "number", required: false, defaultValue: MODBUS_TCP_DEFAULT_TIMEOUT_MS, min: 100, max: 60000, step: 100, hint: "单次 Modbus 事务的等待毫秒数" },
+    ],
+  },
   PLC_MODBUS_TCP: {
     id: "PLC_MODBUS_TCP_GATEWAY",
     protocol: "PLC_MODBUS_TCP",
@@ -288,6 +307,7 @@ export const DEVICE_PROTOCOL_LABELS: Record<DeviceProtocol, string> = {
   HTTP: "设备回调（设备自己上报）",
   MODBUS_TCP: "现场总线 Modbus TCP（平台主动轮询）",
   MQTT: "MQTT 直连（设备订阅平台主题）",
+  MODBUS_RTU: "现场总线 Modbus RTU（RS-485 串口，平台主动轮询）",
   PLC_MODBUS_TCP: "PLC over Modbus TCP",
   SIEMENS_S7: "西门子 S7comm",
   MITSUBISHI_MC: "三菱 MC Protocol",
@@ -335,7 +355,7 @@ export function fieldAccessCatalogue(): FieldAccessCatalogue {
       return {
         key,
         label: profile.label,
-        protocol: "MODBUS_TCP",
+        protocol: "MODBUS_TCP" as "MODBUS_TCP" | "MODBUS_RTU",
         applicableTypes: profile.applicableTypes,
         meter: profile.meter === null ? null : { ...profile.meter, wordOrderLabel: MODBUS_WORD_ORDER_LABELS[profile.meter.wordOrder] },
       };
@@ -367,7 +387,7 @@ export interface FieldAccessCatalogue {
     parameters: DeviceConnectionParameter[];
   }>;
   defaultProtocol: DeviceProtocol;
-  profiles: Array<{ key: string; label: string; protocol: "MODBUS_TCP"; applicableTypes: DeviceType[]; meter: (ModbusMeter & { wordOrderLabel: string }) | null }>;
+  profiles: Array<{ key: string; label: string; protocol: "MODBUS_TCP" | "MODBUS_RTU"; applicableTypes: DeviceType[]; meter: (ModbusMeter & { wordOrderLabel: string }) | null }>;
   plcProfiles: Array<{
     key: string;
     label: string;
@@ -380,10 +400,17 @@ export interface FieldAccessCatalogue {
   defaults: { port: number; unitId: number; timeoutMs: number };
 }
 
-/** MODBUS_TCP 设备的接入绑定 */
+/** MODBUS_TCP / MODBUS_RTU 设备的接入绑定：TCP 给 host/port，RTU 给串口参数，两者共用剖面与报警字/校时扩展 */
 export interface ModbusBinding {
-  host: string;
-  port: number;
+  /** TCP 接入地址；RTU 接入为空 */
+  host?: string;
+  port?: number;
+  /** RTU 串口设备路径：/dev/ttyUSB0、COM3；给出后按串口参数连接 */
+  serialPort?: string;
+  baudRate?: number;
+  dataBits?: number;
+  parity?: Parity;
+  stopBits?: number;
   unitId: number;
   profile: string;
   timeoutMs: number;
@@ -391,6 +418,25 @@ export interface ModbusBinding {
   alarmWord?: { point: number; bits: number } | undefined;
   /** 校时点位（可选）：给出保持寄存器起始地址时，SYNC_TIME 指令把当前时间写入该寄存器 */
   timePoint?: number | undefined;
+}
+
+function checkParity(value: unknown): Parity {
+  if (value === undefined || value === null) return MODBUS_RTU_DEFAULT_PARITY;
+  const resolved = String(value);
+  if (!["none", "even", "odd"].includes(resolved)) throw new Error("校验位需为 none/even/odd");
+  return resolved as Parity;
+}
+
+function checkSerialParams(value: Record<string, unknown>): { serialPort: string; baudRate: number; dataBits: number; parity: Parity; stopBits: number } {
+  const serialPort = typeof value.serialPort === "string" ? value.serialPort.trim() : "";
+  if (!serialPort) throw new Error("串口设备路径（serialPort）需为非空路径，如 /dev/ttyUSB0 或 COM3");
+  const baudRate = value.baudRate === undefined || value.baudRate === null ? MODBUS_RTU_DEFAULT_BAUD_RATE : Number(value.baudRate);
+  if (![1200, 2400, 4800, 9600, 19200, 38400, 57600, 115200].includes(baudRate)) throw new Error("波特率需为 1200~115200 的常用档位");
+  const dataBits = value.dataBits === undefined || value.dataBits === null ? MODBUS_RTU_DEFAULT_DATA_BITS : Number(value.dataBits);
+  if (![5, 6, 7, 8].includes(dataBits)) throw new Error("数据位需为 5~8 的整数");
+  const stopBits = value.stopBits === undefined || value.stopBits === null ? MODBUS_RTU_DEFAULT_STOP_BITS : Number(value.stopBits);
+  if (![1, 2].includes(stopBits)) throw new Error("停止位需为 1 或 2");
+  return { serialPort, baudRate, dataBits, parity: checkParity(value.parity), stopBits };
 }
 
 /**
@@ -404,12 +450,14 @@ export function parseModbusBinding(raw: unknown, deviceType?: DeviceType): Modbu
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("现场接入绑定需为 JSON 对象");
   const value = raw as Record<string, unknown>;
 
+  // RTU 绑定：以 serialPort 为标志；串口参数与 TCP 的 host/port 二选一，都给或都不给都算配置错误
+  const serial = value.serialPort !== undefined && value.serialPort !== null ? checkSerialParams(value) : null;
   const host = typeof value.host === "string" ? value.host.trim() : "";
-  // IPv6 也允许带方括号，这里只要求非空且不含空格：真正的可达性由网关连接结果反映
-  if (!host || /\s/.test(host)) throw new Error("接入地址（host）需为设备或现场网关的 IPv4/IPv6 或域名");
+  if (serial && (host || value.port !== undefined)) throw new Error("Modbus RTU 绑定只配串口参数，不应再给 host/port");
+  if (!serial && (!host || /\s/.test(host))) throw new Error("现场接入绑定需给出接入地址（host）或串口路径（serialPort）");
 
-  const port = value.port === undefined || value.port === null ? MODBUS_TCP_DEFAULT_PORT : Number(value.port);
-  if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("接入端口需为 1~65535 的整数");
+  const port: number | undefined = serial ? undefined : (value.port === undefined || value.port === null ? MODBUS_TCP_DEFAULT_PORT : Number(value.port));
+  if (port !== undefined && (!Number.isInteger(port) || port < 1 || port > 65535)) throw new Error("接入端口需为 1~65535 的整数");
 
   const unitId = value.unitId === undefined || value.unitId === null ? MODBUS_DEFAULT_UNIT_ID : Number(value.unitId);
   if (!Number.isInteger(unitId) || unitId < 0 || unitId > 255) throw new Error("单元标识（unitId）需为 0~255 的整数");
@@ -431,7 +479,16 @@ export function parseModbusBinding(raw: unknown, deviceType?: DeviceType): Modbu
     throw new Error("校时点位（timePoint）需为 0~65535 的寄存器地址");
   }
 
-  return { host, port, unitId, profile, timeoutMs, ...(alarmWord ? { alarmWord } : {}), ...(timePoint !== undefined ? { timePoint } : {}) };
+  return {
+    ...(host ? { host } : {}),
+    ...(port !== undefined ? { port } : {}),
+    ...(serial ? { serialPort: serial.serialPort, baudRate: serial.baudRate, dataBits: serial.dataBits, parity: serial.parity, stopBits: serial.stopBits } : {}),
+    unitId,
+    profile,
+    timeoutMs,
+    ...(alarmWord ? { alarmWord } : {}),
+    ...(timePoint !== undefined ? { timePoint } : {}),
+  };
 }
 
 /** 解析可选报警字配置：{ point, bits }，bits 缺省 8 位、上限 32 */

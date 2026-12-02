@@ -2,6 +2,7 @@ import { isJobCommandType } from "@agri/contracts";
 import { diffAlarmWord, type AlarmBitChange } from "./alarm-word.js";
 import { fieldGatewayProtocols, getModbusProfile, isPlcProtocol, readModbusBinding } from "./device-binding.js";
 import type { ModbusBinding } from "./device-binding.js";
+import { ModbusRtuClient } from "./modbus-rtu.js";
 import { ModbusTcpClient, combineUint32 } from "./modbus-tcp.js";
 import { DEFAULT_TENANT } from "./device.repository.js";
 import type { Device, DeviceRepository } from "./device.repository.js";
@@ -340,7 +341,21 @@ export class FieldGateway {
     this.intervalMs = Math.max(500, Number(options.intervalMs ?? process.env.FIELD_GATEWAY_INTERVAL_MS ?? DEFAULT_FIELD_GATEWAY_INTERVAL_MS) || DEFAULT_FIELD_GATEWAY_INTERVAL_MS);
     this.clientFor =
       options.clientFor ??
-      ((_device, binding) => new ModbusTcpClient({ host: binding.host, port: binding.port, unitId: binding.unitId, timeoutMs: binding.timeoutMs }));
+      ((device, binding) => {
+        if (device.protocol === "MODBUS_RTU" || binding.serialPort) {
+          if (!binding.serialPort) throw new Error("Modbus RTU 设备缺少串口参数（serialPort）");
+          return new ModbusRtuClient({
+            serialPort: binding.serialPort,
+            ...(binding.baudRate !== undefined ? { baudRate: binding.baudRate } : {}),
+            ...(binding.dataBits !== undefined ? { dataBits: binding.dataBits } : {}),
+            ...(binding.parity !== undefined ? { parity: binding.parity } : {}),
+            ...(binding.stopBits !== undefined ? { stopBits: binding.stopBits } : {}),
+            unitId: binding.unitId,
+            timeoutMs: binding.timeoutMs,
+          });
+        }
+        return new ModbusTcpClient({ host: binding.host!, port: binding.port!, unitId: binding.unitId, timeoutMs: binding.timeoutMs });
+      });
     this.plcClientFor = options.plcClientFor ?? ((_device, config) => createPlcClient(config, this.configCipher));
     this.configCipher = options.configCipher;
     this.onError = options.onError ?? ((device, command, error) => console.warn(`[field-gateway] ${device.deviceNo} 指令 ${command.id} 失败：${error.message}`));

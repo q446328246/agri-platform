@@ -299,7 +299,7 @@ export interface DeviceProtocolOption {
   driverId: string;
   driverLabel: string;
   description: string;
-  connectionKind: 'NONE' | 'MODBUS_TCP' | 'MQTT' | 'PLC';
+  connectionKind: 'NONE' | 'MODBUS_TCP' | 'MODBUS_RTU' | 'MQTT' | 'PLC';
   runtime: 'DEVICE_CALLBACK' | 'FIELD_GATEWAY' | 'MQTT_BROKER' | 'PLC_DRIVER';
   requiresBinding: boolean;
   parameters: DeviceConnectionParameter[];

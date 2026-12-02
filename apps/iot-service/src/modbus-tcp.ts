@@ -102,13 +102,13 @@ function checkUnitId(unitId: number): void {
  * 异常响应（功能码 | 0x80 + 异常码）转成 ModbusException。
  * 对端是现场设备，报文可能残缺，缺异常码时按传输错误报出，别让 RangeError 冒出来。
  */
-function asModbusException(pdu: Buffer): ModbusException {
+export function asModbusException(pdu: Buffer): ModbusException {
   if (pdu.length < 2) throw new ModbusTransportError("异常响应缺少异常码字节");
   return new ModbusException(pdu.readUInt8(0) & 0x7f, pdu.readUInt8(1));
 }
 
 /** 响应 PDU 首字节是否为异常功能码 */
-function isException(pdu: Buffer): boolean {
+export function isException(pdu: Buffer): boolean {
   return (pdu.readUInt8(0) & 0x80) === 0x80;
 }
 

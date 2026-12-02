@@ -76,7 +76,7 @@ function publicDevice(device: Device) {
   const driver = resolveDeviceProtocolDriver(device.protocol, device.driverId);
   const connection = driver.connectionKind === "MQTT"
     ? mqtt ? publicMqttConfig(mqtt) : null
-    : driver.connectionKind === "MODBUS_TCP"
+    : driver.connectionKind === "MODBUS_TCP" || driver.connectionKind === "MODBUS_RTU"
       ? device.binding ?? null
       : driver.connectionKind === "PLC"
         ? plc ? publicPlcConfig(plc) : null
@@ -99,10 +99,10 @@ function legacyConnection(body: Record<string, unknown>, driver: DeviceProtocolD
     return body.plc;
   }
   if (driver.connectionKind === "MQTT") {
-    if (body.binding !== undefined && body.binding !== null) throw new HttpError("只有 Modbus TCP 协议需要现场绑定");
+    if (body.binding !== undefined && body.binding !== null) throw new HttpError("只有现场总线协议需要现场绑定");
     return body.mqtt;
   }
-  if (driver.connectionKind === "MODBUS_TCP") {
+  if (driver.connectionKind === "MODBUS_TCP" || driver.connectionKind === "MODBUS_RTU") {
     if (body.mqtt !== undefined && body.mqtt !== null) throw new HttpError("只有 MQTT 协议需要 MQTT 连接配置");
     return body.binding;
   }
@@ -123,12 +123,12 @@ function normalizeConnection(
     if (raw !== undefined && raw !== null) throw new HttpError(`${driver.protocol} 回调式接入没有连接参数`);
     return { binding: null, mqtt: null, plc: null };
   }
-  if (raw === undefined || raw === null) throw new HttpError(`${driver.protocol} 接入必须提供连接参数${driver.connectionKind === "MODBUS_TCP" ? "（现场绑定）" : ""}`);
+  if (raw === undefined || raw === null) throw new HttpError(`${driver.protocol} 接入必须提供连接参数${["MODBUS_TCP", "MODBUS_RTU"].includes(driver.connectionKind) ? "（现场绑定）" : ""}`);
   if (driver.connectionKind === "PLC" && isPlcProtocol(driver.protocol)) {
     const parsed = normalizePlcConfig(driver.protocol, raw, deviceType, current?.plc, cipher);
     return { binding: null, mqtt: null, plc: parsed.config };
   }
-  if (driver.connectionKind === "MODBUS_TCP") {
+  if (driver.connectionKind === "MODBUS_TCP" || driver.connectionKind === "MODBUS_RTU") {
     const value = raw as Record<string, unknown>;
     const merged = current?.binding && typeof raw === "object" && !Array.isArray(raw) ? { ...current.binding, ...value } : raw;
     return { binding: normalizeBinding(driver.protocol, merged, deviceType), mqtt: null, plc: null };

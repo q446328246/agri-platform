@@ -244,7 +244,8 @@ describe("iot HTTP API", () => {
     const base = await start(createIotHttpServer());
     const list = await jsonOf(await fetch(`${base}/api/v1/devices?size=200`));
     const simulators = list.data.items.filter((item: { id: string }) => item.id.startsWith("device-demo-sim-"));
-    expect(simulators.map((item: { protocol: string }) => item.protocol).sort()).toEqual([...DEVICE_PROTOCOLS].sort());
+    // MODBUS_RTU 走真实串口，无法进程内模拟，传输层由 modbus-rtu.spec 覆盖；模拟泵覆盖其余七种协议
+    expect(simulators.map((item: { protocol: string }) => item.protocol).sort()).toEqual(DEVICE_PROTOCOLS.filter((protocol) => protocol !== "MODBUS_RTU").sort());
     expect(simulators.every((item: { type: string; status: string }) => item.type === "IRRIGATION_PUMP" && item.status === "OFFLINE")).toBe(true);
 
     const heartbeat = (body: unknown, headers: Record<string, string> = {}) => fetch(`${base}/api/v1/device/heartbeat`, {
@@ -302,9 +303,9 @@ describe("设备现场接入绑定", () => {
     const base = await start(createIotHttpServer());
     const post = (body: unknown) => fetch(`${base}/api/v1/devices`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
 
-    const unknownProtocol = await post({ deviceNo: "DZ-X-110", name: "非法协议", type: "SOIL_SENSOR", protocol: "MODBUS_RTU" });
+    const unknownProtocol = await post({ deviceNo: "DZ-X-110", name: "非法协议", type: "SOIL_SENSOR", protocol: "MODBUS_RS485" });
     expect(unknownProtocol.status).toBe(400);
-    expect((await jsonOf(unknownProtocol)).message).toContain("MODBUS_TCP");
+    expect((await jsonOf(unknownProtocol)).message).toContain("MODBUS_RTU");
 
     const noBinding = await post({ deviceNo: "DZ-X-111", name: "缺绑定", type: "IRRIGATION_PUMP", protocol: "MODBUS_TCP" });
     expect(noBinding.status).toBe(400);
@@ -329,8 +330,25 @@ describe("设备现场接入绑定", () => {
     const blankHost = await post({ deviceNo: "DZ-X-116", name: "空地址", type: "IRRIGATION_VALVE", protocol: "MODBUS_TCP", binding: { host: "  ", profile: "WATER_M3" } });
     expect(blankHost.status).toBe(400);
 
+    // RTU 建档：串口参数齐、剖面对类型，driver_id 落 MODBUS_RTU_GATEWAY
+    const rtuCreated = await post({ deviceNo: "DZ-X-117", name: "RTU 闸门", type: "IRRIGATION_VALVE", protocol: "MODBUS_RTU", binding: { serialPort: "/dev/ttyUSB0", baudRate: 9600, unitId: 2, profile: "WATER_M3" } });
+    expect(rtuCreated.status).toBe(201);
+    const rtuBody = await jsonOf(rtuCreated);
+    expect(rtuBody.data).toMatchObject({ protocol: "MODBUS_RTU", driverId: "MODBUS_RTU_GATEWAY" });
+    expect(rtuBody.data.binding).toMatchObject({ serialPort: "/dev/ttyUSB0", baudRate: 9600, unitId: 2, profile: "WATER_M3", timeoutMs: 2000 });
+
+    // RTU 绑定里再塞 host/port 是配置错误，两套地址参数互斥
+    const rtuMixed = await post({ deviceNo: "DZ-X-118", name: "RTU 混配", type: "IRRIGATION_VALVE", protocol: "MODBUS_RTU", binding: { serialPort: "/dev/ttyUSB0", host: "10.0.0.1", profile: "WATER_M3" } });
+    expect(rtuMixed.status).toBe(400);
+    expect((await jsonOf(rtuMixed)).message).toContain("RTU");
+
+    // RTU 缺串口路径同样拒
+    const rtuNoPort = await post({ deviceNo: "DZ-X-119", name: "RTU 缺串口", type: "IRRIGATION_VALVE", protocol: "MODBUS_RTU", binding: { unitId: 2, profile: "WATER_M3" } });
+    expect(rtuNoPort.status).toBe(400);
+    expect((await jsonOf(rtuNoPort)).message).toContain("serialPort");
+
     const listed = await jsonOf(await fetch(`${base}/api/v1/devices?size=200`));
-    expect(listed.data.total).toBe(demoDevices().length);
+    expect(listed.data.total).toBe(demoDevices().length + 1);
   });
 
   it("改协议必须同时给出配套绑定，改回回调式时绑定清空", async () => {

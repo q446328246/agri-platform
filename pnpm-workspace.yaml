@@ -11,3 +11,4 @@ allowBuilds:
   "@vue/devtools-api": true
   element-plus: true
   '@parcel/watcher': true
+  '@serialport/bindings-cpp': true

@@ -26,7 +26,7 @@ describe("PLC 协议目录与连接配置", () => {
     const plcProtocols = DEVICE_PROTOCOLS.filter((protocol) => getDeviceProtocolDriver(protocol).runtime === "PLC_DRIVER");
     expect(plcProtocols).toEqual(["PLC_MODBUS_TCP", "SIEMENS_S7", "MITSUBISHI_MC", "OPC_UA"]);
     expect(new Set(plcProtocols.map((protocol) => getDeviceProtocolDriver(protocol).id)).size).toBe(4);
-    expect(fieldGatewayProtocols()).toEqual(["MODBUS_TCP", ...plcProtocols]);
+    expect(fieldGatewayProtocols()).toEqual(["MODBUS_TCP", "MODBUS_RTU", ...plcProtocols]);
     for (const protocol of plcProtocols) {
       expect(plcProfiles(protocol)).toHaveLength(3);
       expect(getDeviceProtocolDriver(protocol).parameters.map((parameter) => parameter.key)).toEqual(
