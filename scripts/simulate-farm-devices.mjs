@@ -19,6 +19,7 @@ import { createServer } from "node:net";
 const TELEMETRY_URL = (process.env.TELEMETRY_SERVICE_URL ?? "http://127.0.0.1:3004").replace(/\/+$/, "");
 const IOT_URL = (process.env.IOT_SERVICE_URL ?? "http://127.0.0.1:3003").replace(/\/+$/, "");
 const DEVICE_TOKEN = process.env.DEVICE_CALLBACK_TOKEN ?? "";
+const INTERNAL_TOKEN = process.env.INTERNAL_TOKEN ?? "agri-internal";
 const TENANT = process.env.TENANT_ID ?? "tenant-demo";
 
 function log(message) {
@@ -185,6 +186,18 @@ function startModbusSlave(port, unitIds, profile) {
   return new Promise((resolve) => server.listen(port, "0.0.0.0", () => resolve(server)));
 }
 
+// ---------- 现场网关探活 ----------
+const FIELD_DEVICES = ["sim-pump-001", "sim-valve-001", "sim-fert-001", "sim-plc-001"];
+async function sweepFieldDevices() {
+  for (const deviceId of FIELD_DEVICES) {
+    await fetch(`${IOT_URL}/api/v1/internal/devices/activity`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-internal-token": INTERNAL_TOKEN, "x-tenant-id": TENANT },
+      body: JSON.stringify({ deviceId }),
+    }).catch(() => undefined);
+  }
+}
+
 // ---------- 主流程 ----------
 const HTTP_REPORT_INTERVAL_MS = Number(process.env.SIM_HTTP_INTERVAL_MS ?? 30_000);
 const LORA_INTERVAL_MS = Number(process.env.SIM_LORA_INTERVAL_MS ?? 30_000);
@@ -266,6 +279,12 @@ async function main() {
   loraTimer.unref();
 
   log(`HTTP 传感器间隔 ${HTTP_REPORT_INTERVAL_MS}ms，LoRa 间隔 ${LORA_INTERVAL_MS}ms`);
+
+  // 现场网关探活：Modbus 被动设备靠网关周期性确认可达来维持在线（不靠执行指令才点亮）
+  const sweepTimer = setInterval(() => void sweepFieldDevices(), Number(process.env.SIM_SWEEP_INTERVAL_MS ?? 15_000));
+  sweepTimer.unref();
+  await sweepFieldDevices();
+  log("现场网关探活已启动（Modbus 设备 15s 一次）");
 
   process.once("SIGINT", () => { log("仿真器退出"); process.exit(0); });
   process.once("SIGTERM", () => { log("仿真器退出"); process.exit(0); });

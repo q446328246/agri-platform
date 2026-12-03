@@ -169,6 +169,8 @@ services:
       TELEMETRY_SERVICE_URL: http://127.0.0.1:3004
       MQTT_URL: mqtts://emqx:8883
       MQTT_CA_PATH: /run/secrets/mqtt-ca.crt
+      # 现场网关探活：Modbus 被动设备靠周期性可达确认维持在线
+      INTERNAL_TOKEN: ${INTERNAL_TOKEN:-agri-internal}
     volumes:
       - ./emqx/certs/ca.crt:/run/secrets/mqtt-ca.crt:ro
     network_mode: "service:app"
