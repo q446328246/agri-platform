@@ -320,7 +320,7 @@ async function fitToPoints() {
   map.fitBounds(bounds, { paddingTopLeft: [pad.left, pad.top], paddingBottomRight: [pad.right, pad.bottom], maxZoom: 17 })
 }
 
-function startLine(cat: LineCat) {
+function startLine(cat: LineCat | 'ROAD') {
   if (!begin({ kind: 'line', mode: 'create', cat })) return
   draftType.value = defaultTypeOfCat[cat]
   draftPlotCode.value = ''

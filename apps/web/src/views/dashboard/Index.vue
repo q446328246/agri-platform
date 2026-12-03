@@ -28,7 +28,7 @@
                 type="button"
                 @click="handleMenu(item)"
               >
-                <span v-if="item.layer" class="swatch" :style="{ background: catColor(item.layer) }"></span>
+                <span v-if="item.layer" class="swatch" :style="{ background: item.layer === 'ROAD' ? roadColor : catColor(item.layer) }"></span>
                 <span v-else class="item-dot"></span>
                 <span class="item-label">{{ item.label }}</span>
               </button>
@@ -209,7 +209,7 @@ import { getPlotTypeText } from '@/utils'
 import { baseMapCrs, baseMapLabelOf, baseMapMaxZoom, createBaseLayer, createBaseLayers, isGcjBaseMap, readStoredBaseMap, storeBaseMap, type BaseMapKey } from '@/utils/basemap'
 import { parsePlotBoundaries, polygonAreaMu, type PlotBoundary, type PlotBoundarySource } from '@/utils/geo'
 import { exportMapPng } from '@/utils/mapExport'
-import { LINE_PANEL_BRIDGE, catColor, categorize, lineCategories, lineColorOf, lineTypeLabel, machineTypeLabel } from '@/utils/infraLine'
+import { LINE_PANEL_BRIDGE, catColor, categorize, lineCategories, lineColorOf, lineTypeLabel, machineTypeLabel, roadColor } from '@/utils/infraLine'
 import type { LineCat, LinePanelBridge } from '@/utils/infraLine'
 import MapShapeEditor from '@/components/MapShapeEditor.vue'
 import BaseMapSwitch from '@/components/BaseMapSwitch.vue'
@@ -224,7 +224,8 @@ const userStore = useUserStore()
 // ---------- 图层与底图状态 ----------
 type LayerKey = 'devices' | 'fields' | 'zones'
 const visibleLayers = reactive<Record<LayerKey, boolean>>({ devices: true, fields: true, zones: true })
-const lineState = reactive<Record<LineCat, boolean>>({ WATER: true, ELECTRIC: true, NET: true })
+// 机耕道常显（无开关），lineState 恒 true；水/电/网线可切换
+const lineState = reactive<Record<LineCat | 'ROAD', boolean>>({ WATER: true, ELECTRIC: true, NET: true, ROAD: true })
 const layerOpen = ref(false)
 const menuCollapsed = ref(false)
 
@@ -240,7 +241,7 @@ const baseMapKey = ref<BaseMapKey>(readStoredBaseMap())
 const baseMapLabel = computed(() => baseMapLabelOf(baseMapKey.value))
 
 // ---------- 左侧功能菜单（地图内浮层面板） ----------
-interface MenuItem { label: string; panel?: string; layer?: LineCat; draw?: MapShapeKind; perm?: string | string[] }
+interface MenuItem { label: string; panel?: string; layer?: LineCat | 'ROAD'; draw?: MapShapeKind; perm?: string | string[] }
 interface MenuGroup { title: string; icon: string; items: MenuItem[] }
 const icon = (path: string): string => `<svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor"><path d="${path}"/></svg>`
 
@@ -289,6 +290,7 @@ const menuGroups: MenuGroup[] = [
       { label: '水线', layer: 'WATER', draw: 'line' },
       { label: '电线', layer: 'ELECTRIC', draw: 'line' },
       { label: '网线', layer: 'NET', draw: 'line' },
+      { label: '机耕道', layer: 'ROAD', draw: 'line' },
     ],
   },
   {
@@ -553,7 +555,8 @@ function onCustomUpdated() {
   switchBaseMap('custom', true)
 }
 
-function toggleLine(cat: LineCat) {
+function toggleLine(cat: LineCat | 'ROAD') {
+  if (cat === 'ROAD') return // 机耕道常显，不给关闭开关
   lineState[cat] = !lineState[cat]
   if (!map || !lineLayers[cat]) return
   lineState[cat] ? lineLayers[cat].addTo(map) : map.removeLayer(lineLayers[cat])

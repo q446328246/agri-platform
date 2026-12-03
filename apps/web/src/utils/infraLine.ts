@@ -21,7 +21,7 @@ export const lineTypeOptions: Array<{ value: InfraLineType; label: string }> = [
   { value: 'ROAD', label: '机耕道' },
 ]
 
-export const defaultTypeOfCat: Record<LineCat, InfraLineType> = { WATER: 'IRRIGATION_PIPE', ELECTRIC: 'ELECTRIC_LINE', NET: 'TELECOM' }
+export const defaultTypeOfCat: Record<LineCat | 'ROAD', InfraLineType> = { WATER: 'IRRIGATION_PIPE', ELECTRIC: 'ELECTRIC_LINE', NET: 'TELECOM', ROAD: 'ROAD' }
 
 /** 灌溉/施肥管→水线，电力线→电线，通信线→网线，机耕道自成一类 */
 export function categorize(type: InfraLineType): LineCat | 'ROAD' {

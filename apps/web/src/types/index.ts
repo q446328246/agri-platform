@@ -173,8 +173,8 @@ export interface CropSeason {
 export interface MapShapeActive {
   kind: MapShapeKind;
   mode: MapShapeMode;
-  /** 管线所属图层分类，用于高亮对应菜单项 */
-  cat?: 'WATER' | 'ELECTRIC' | 'NET';
+  /** 管线所属图层分类，用于高亮对应菜单项；机耕道常显无分类开关，单独表示 */
+  cat?: 'WATER' | 'ELECTRIC' | 'NET' | 'ROAD';
 }
 
 /** 线路适用机型白名单（与 @agri/contracts 的 MachineType 一致） */
