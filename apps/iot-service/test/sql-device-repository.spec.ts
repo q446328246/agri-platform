@@ -194,7 +194,7 @@ describe("SqlDeviceRepository", () => {
       async $queryRawUnsafe<T>(query: string, ...params: unknown[]) {
         calls.push({ query, params });
         if (!query.includes("UPDATE")) return [current] as T;
-        return [{ ...current, name: params[0], type: params[1], status: params[2], plot_code: params[3], protocol: params[4], driver_id: params[5], binding_json: params[6], mqtt_config_json: params[7], plc_config_json: params[8], firmware_version: params[9], updated_at: params[10] }] as T;
+        return [{ ...current, name: params[0], type: params[1], status: params[2], plot_code: params[3], protocol: params[4], driver_id: params[5], binding_json: params[6], mqtt_config_json: params[7], plc_config_json: params[8], firmware_version: params[9], install_lng: params[10], install_lat: params[11], updated_at: params[12] }] as T;
       },
       async $executeRawUnsafe(query: string, ...params: unknown[]) {
         calls.push({ query, params });
@@ -206,17 +206,21 @@ describe("SqlDeviceRepository", () => {
     const statement = calls.find((call) => call.query.includes("UPDATE devices"));
     expect(statement).toBeDefined();
     expect(statement!.query).toContain("RETURNING");
-    expect(statement!.query).toContain("updated_at = $11::timestamptz");
-    expect(statement!.query).toContain("WHERE tenant_id = $12 AND id = $13");
+    expect(statement!.query).toContain("install_lng = $10, install_lat = $11");
+    expect(statement!.query).toContain("updated_at = $13::timestamptz");
+    expect(statement!.query).toContain("WHERE tenant_id = $14 AND id = $15");
     // 名称与类型没传，参数里仍是当前行的取值；解绑地块写成空串而不是 NULL
     expect(statement!.params.slice(0, 4)).toEqual(["甲", "SOIL_SENSOR", "OFFLINE", ""]);
-    // 没传协议与连接：沿用当前行的 HTTP 驱动，三种连接容器均为 NULL
+    // 没传协议与连接：沿用当前行的 HTTP 驱动，三种连接容器均为 NULL；坐标未给则写 NULL
     expect(statement!.params.slice(4, 9)).toEqual(["HTTP", "HTTP_CALLBACK", null, null, null]);
-    expect(statement!.params.slice(11)).toEqual([DEFAULT_TENANT, "device-a"]);
+    expect(statement!.params.slice(9, 11)).toEqual([null, null]);
+    expect(statement!.params.slice(13)).toEqual([DEFAULT_TENANT, "device-a"]);
     expect(updated).toMatchObject({ id: "device-a", tenantId: DEFAULT_TENANT, deviceNo: "DZ-A-1", name: "甲", type: "SOIL_SENSOR", status: "OFFLINE", protocol: "HTTP", driverId: "HTTP_CALLBACK" });
     expect(updated!.plotCode).toBeUndefined();
     expect(updated!.binding).toBeUndefined();
-    expect(updated!.updatedAt).toBe(String(statement!.params[10]));
+    expect(updated!.updatedAt).toBe(String(statement!.params[12]));
+    expect(updated!.installLng).toBeUndefined();
+    expect(updated!.installLat).toBeUndefined();
   });
 
   it("设备不存在时更新返回 null，不发写语句", async () => {

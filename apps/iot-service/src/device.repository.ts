@@ -85,6 +85,9 @@ export interface Device {
   mqtt?: MqttDeviceConfig | undefined;
   /** PLC 协议独立连接配置；不同驱动的字段由 plc-binding 按协议校验，不共用 Modbus binding */
   plc?: PlcDeviceConfig | undefined;
+  /** 固定安装坐标（经度/纬度，WGS84）；点位型设备有值，移动设备留空（用实时遥测定位置） */
+  installLng?: number | undefined;
+  installLat?: number | undefined;
   /** 最后一次上报时间；新登记但尚未上报的设备为 null，不拿当前时刻冒充 */
   lastSeenAt: string | null;
   /** 当前固件版本（OTA）；从未上报/未登记为 undefined，不臆造版本号 */
@@ -107,6 +110,9 @@ export interface CreateDeviceInput {
   binding?: ModbusBinding | LoraBinding | undefined;
   mqtt?: MqttDeviceConfig | undefined;
   plc?: PlcDeviceConfig | undefined;
+  /** 固定安装坐标：点位型设备（墒情/气象/杀虫灯等）在安装位置登记 */
+  installLng?: number | undefined;
+  installLat?: number | undefined;
 }
 
 /**
@@ -135,6 +141,9 @@ export interface UpdateDeviceInput {
   plc?: PlcDeviceConfig | null;
   /** 固件版本（OTA 目标/回填）；省略表示不改 */
   firmwareVersion?: string;
+  /** 固定安装坐标；传 null 表示清除坐标（改回仅绑地块） */
+  installLng?: number | null;
+  installLat?: number | null;
 }
 
 /** 台账筛选条件，全部为精确或子串匹配，缺省不过滤 */
@@ -300,6 +309,7 @@ export class InMemoryDeviceRepository implements DeviceRepository {
       ...(input.binding ? { binding: structuredClone(input.binding) } : {}),
       ...(input.mqtt ? { mqtt: structuredClone(input.mqtt) } : {}),
       ...(input.plc ? { plc: structuredClone(input.plc) } : {}),
+      ...(input.installLng !== undefined && input.installLat !== undefined ? { installLng: input.installLng, installLat: input.installLat } : {}),
       lastSeenAt: null,
       createdAt: timestamp,
       updatedAt: timestamp,
@@ -376,10 +386,17 @@ function mergeDevice(current: Device, input: UpdateDeviceInput, updatedAt: strin
   if (input.plc === null) delete merged.plc;
   else if (input.plc !== undefined) merged.plc = structuredClone(input.plc);
   if (input.firmwareVersion !== undefined) merged.firmwareVersion = input.firmwareVersion;
+  if (input.installLng === null || input.installLat === null) {
+    delete merged.installLng;
+    delete merged.installLat;
+  } else if (input.installLng !== undefined && input.installLat !== undefined) {
+    merged.installLng = input.installLng;
+    merged.installLat = input.installLat;
+  }
   return merged;
 }
 
-const DEVICE_COLUMNS = "id, tenant_id, device_no, name, type, status, plot_code, protocol, driver_id, binding_json, mqtt_config_json, plc_config_json, last_seen_at, firmware_version, created_at, updated_at";
+const DEVICE_COLUMNS = "id, tenant_id, device_no, name, type, status, plot_code, protocol, driver_id, binding_json, mqtt_config_json, plc_config_json, install_lng, install_lat, last_seen_at, firmware_version, created_at, updated_at";
 
 /** JSONB 列在不同驱动下可能是对象也可能是文本，两种都收成绑定对象；空值返回 undefined 而不是 null */
 function toBinding(row: Record<string, unknown>): ModbusBinding | undefined {
@@ -429,6 +446,8 @@ export class SqlDeviceRepository implements DeviceRepository {
       ...(plc ? { plc } : {}),
       lastSeenAt: row.last_seen_at === null || row.last_seen_at === undefined ? null : toIsoTimestamp(row.last_seen_at),
       ...(row.firmware_version === null || row.firmware_version === undefined || row.firmware_version === "" ? {} : { firmwareVersion: String(row.firmware_version) }),
+      ...(row.install_lng !== null && row.install_lng !== undefined && Number.isFinite(Number(row.install_lng)) ? { installLng: Number(row.install_lng) } : {}),
+      ...(row.install_lat !== null && row.install_lat !== undefined && Number.isFinite(Number(row.install_lat)) ? { installLat: Number(row.install_lat) } : {}),
       createdAt: toIsoTimestamp(row.created_at),
       updatedAt: toIsoTimestamp(row.updated_at),
     };
@@ -510,8 +529,8 @@ export class SqlDeviceRepository implements DeviceRepository {
       updatedAt: timestamp,
     };
     await this.client.$executeRawUnsafe(
-      `INSERT INTO devices (id, tenant_id, device_no, name, type, status, plot_code, protocol, driver_id, binding_json, mqtt_config_json, plc_config_json, last_seen_at, firmware_version, created_at, updated_at)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb, $11::jsonb, $12::jsonb, NULL, $13, $14::timestamptz, $15::timestamptz)`,
+      `INSERT INTO devices (id, tenant_id, device_no, name, type, status, plot_code, protocol, driver_id, binding_json, mqtt_config_json, plc_config_json, install_lng, install_lat, last_seen_at, firmware_version, created_at, updated_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb, $11::jsonb, $12::jsonb, $13, $14, NULL, $15, $16::timestamptz, $17::timestamptz)`,
       device.id,
       device.tenantId,
       device.deviceNo,
@@ -524,6 +543,8 @@ export class SqlDeviceRepository implements DeviceRepository {
       device.binding ? JSON.stringify(device.binding) : null,
       device.mqtt ? JSON.stringify(device.mqtt) : null,
       device.plc ? JSON.stringify(device.plc) : null,
+      input.installLng ?? null,
+      input.installLat ?? null,
       device.firmwareVersion ?? null,
       device.createdAt,
       device.updatedAt,
@@ -536,8 +557,8 @@ export class SqlDeviceRepository implements DeviceRepository {
     if (!current) return null;
     const next = mergeDevice(current, input, new Date().toISOString());
     const rows = await this.client.$queryRawUnsafe<Record<string, unknown>[]>(
-      `UPDATE devices SET name = $1, type = $2, status = $3, plot_code = $4, protocol = $5, driver_id = $6, binding_json = $7::jsonb, mqtt_config_json = $8::jsonb, plc_config_json = $9::jsonb, firmware_version = $10, updated_at = $11::timestamptz
-       WHERE tenant_id = $12 AND id = $13
+      `UPDATE devices SET name = $1, type = $2, status = $3, plot_code = $4, protocol = $5, driver_id = $6, binding_json = $7::jsonb, mqtt_config_json = $8::jsonb, plc_config_json = $9::jsonb, install_lng = $10, install_lat = $11, firmware_version = $12, updated_at = $13::timestamptz
+       WHERE tenant_id = $14 AND id = $15
        RETURNING ${DEVICE_COLUMNS}`,
       next.name,
       next.type,
@@ -549,6 +570,8 @@ export class SqlDeviceRepository implements DeviceRepository {
       next.mqtt ? JSON.stringify(next.mqtt) : null,
       next.plc ? JSON.stringify(next.plc) : null,
       next.firmwareVersion ?? null,
+      next.installLng ?? null,
+      next.installLat ?? null,
       next.updatedAt,
       tenantId,
       id,

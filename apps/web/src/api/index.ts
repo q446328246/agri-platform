@@ -416,11 +416,11 @@ export const iotApi = {
     return get<DeviceFieldAccess>('/devices/field-access')
   },
   /** 登记新设备：deviceNo 台账内唯一，type/status 取值见 utils/device.ts；返回的 lastSeenAt 为 null 表示尚未上报 */
-  createDevice(data: { deviceNo: string; name: string; type: string; status: 'ONLINE' | 'OFFLINE'; plotCode?: string | undefined; protocol?: string | undefined; driverId?: string | undefined; connection?: Record<string, string | number> | undefined; binding?: DeviceModbusBinding | undefined; mqtt?: DeviceMqttConfigInput }): Promise<any> {
+  createDevice(data: { deviceNo: string; name: string; type: string; status: 'ONLINE' | 'OFFLINE'; plotCode?: string | undefined; protocol?: string | undefined; driverId?: string | undefined; connection?: Record<string, string | number> | undefined; binding?: DeviceModbusBinding | undefined; mqtt?: DeviceMqttConfigInput; installCoords?: { lng: number; lat: number } }): Promise<any> {
     return post<any>('/devices', data)
   },
   /** 台账配置编辑：字段省略即不改，plotCode 传空串表示解绑地块；设备编号不可改 */
-  updateDevice(id: string, data: { name?: string; type?: string; status?: 'ONLINE' | 'OFFLINE'; plotCode?: string; protocol?: string; driverId?: string; connection?: Record<string, string | number> | null; binding?: DeviceModbusBinding | null; mqtt?: DeviceMqttConfigInput | null }): Promise<any> {
+  updateDevice(id: string, data: { name?: string; type?: string; status?: 'ONLINE' | 'OFFLINE'; plotCode?: string; protocol?: string; driverId?: string; connection?: Record<string, string | number> | null; binding?: DeviceModbusBinding | null; mqtt?: DeviceMqttConfigInput | null; installCoords?: { lng: number; lat: number } | null }): Promise<any> {
     return put<any>(`/devices/${encodeURIComponent(id)}`, data)
   },
   /** 下载平台默认 CA；设备已上传独立 CA 时优先按设备 id 下载 */

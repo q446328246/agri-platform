@@ -100,6 +100,7 @@ class HttpError extends Error {
 
 function publicDevice(device: Device) {
   const { mqtt, plc, ...rest } = device;
+  const installCoords = device.installLng !== undefined && device.installLat !== undefined ? { lng: device.installLng, lat: device.installLat } : undefined;
   const driver = resolveDeviceProtocolDriver(device.protocol, device.driverId);
   const connection = driver.connectionKind === "MQTT"
     ? mqtt ? publicMqttConfig(mqtt) : null
@@ -108,7 +109,7 @@ function publicDevice(device: Device) {
       : driver.connectionKind === "PLC"
         ? plc ? publicPlcConfig(plc) : null
         : {};
-  return { ...rest, connection, ...(mqtt ? { mqtt: publicMqttConfig(mqtt) } : {}) };
+  return { ...rest, connection, installCoords, ...(mqtt ? { mqtt: publicMqttConfig(mqtt) } : {}) };
 }
 
 interface NormalizedConnection {
@@ -176,6 +177,23 @@ function normalizeConnection(
   if (!cipher) throw new HttpError("MQTT 配置加密密钥未配置", 503);
   const parsed = parseMqttConfig(raw, current?.mqtt, cipher);
   return { binding: null, plc: null, mqtt: parsed.config, ...(parsed.password ? { mqttPassword: parsed.password } : {}) };
+}
+
+/** 解析安装坐标：WGS84 经度 -180~180、纬度 -90~90，两位以上小数；给一个则两个必须同给 */
+function parseInstallCoords(raw: unknown): { installLng?: number; installLat?: number } {
+  if (raw === undefined || raw === null) return {};
+  const value = raw as Record<string, unknown>;
+  const hasLng = value.lng !== undefined && value.lng !== null && value.lng !== "";
+  const hasLat = value.lat !== undefined && value.lat !== null && value.lat !== "";
+  if (!hasLng && !hasLat) return {};
+  if (!hasLng || !hasLat) throw new HttpError("安装坐标需成对给出 lng 与 lat");
+  const lng = Number(value.lng);
+  const lat = Number(value.lat);
+  if (!Number.isFinite(lng) || !Number.isFinite(lat)) throw new HttpError("安装坐标需为数字");
+  if (lng < -180 || lng > 180) throw new HttpError("安装经度需在 -180~180 之间");
+  if (lat < -90 || lat > 90) throw new HttpError("安装纬度需在 -90~90 之间");
+  if (Math.round(lng * 1e6) / 1e6 !== lng || Math.round(lat * 1e6) / 1e6 !== lat) throw new HttpError("安装坐标精度不能超过小数点后 6 位");
+  return { installLng: lng, installLat: lat };
 }
 
 async function configuredCa(dependencies: IotDependencies): Promise<string> {
@@ -285,6 +303,7 @@ export function createIotHttpServer(dependencies: IotDependencies = {}): Server 
         const type = text(body.type);
         const status = text(body.status) || "OFFLINE";
         const plotCode = text(body.plotCode);
+        const install = parseInstallCoords(body.installCoords ?? body.coords);
 
         if (!deviceNo) { send(res, 400, null, traceId, "设备编号不能为空"); return; }
         if (!name) { send(res, 400, null, traceId, "设备名称不能为空"); return; }
@@ -313,6 +332,7 @@ export function createIotHttpServer(dependencies: IotDependencies = {}): Server 
           ...(connection.binding ? { binding: connection.binding } : {}),
           ...(connection.mqtt ? { mqtt: connection.mqtt } : {}),
           ...(connection.plc ? { plc: connection.plc } : {}),
+          ...install,
         });
         send(res, 201, publicDevice(created), traceId);
         return;
@@ -396,6 +416,17 @@ export function createIotHttpServer(dependencies: IotDependencies = {}): Server 
           const version = text(body.firmwareVersion);
           if (!version || version.length > 64) { send(res, 400, null, traceId, "固件版本需为 1~64 个字符"); return; }
           input.firmwareVersion = version;
+        }
+        // 安装坐标：{installCoords:{lng,lat}} 设置，{installCoords:null} 清除（改回仅绑地块）
+        if (body.installCoords !== undefined || body.coords !== undefined) {
+          const parsed = parseInstallCoords(body.installCoords ?? body.coords);
+          if (body.installCoords === null || body.coords === null) {
+            input.installLng = null;
+            input.installLat = null;
+          } else {
+            input.installLng = parsed.installLng ?? null;
+            input.installLat = parsed.installLat ?? null;
+          }
         }
         const nextProtocol = body.protocol === undefined ? current.protocol : (text(body.protocol) as DeviceProtocol);
         if (!DEVICE_PROTOCOLS.includes(nextProtocol)) { send(res, 400, null, traceId, `接入协议需为 ${DEVICE_PROTOCOLS.join("/")}`); return; }

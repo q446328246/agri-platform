@@ -202,7 +202,7 @@ import { useRouter } from 'vue-router'
 import L from 'leaflet'
 import 'leaflet/dist/leaflet.css'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { iotApi, messageApi, plotApi, weatherApi, zoneApi } from '@/api'
+import { iotApi, messageApi, plotApi, telemetryApi, weatherApi, zoneApi } from '@/api'
 import type { InfraLine, InfraLineType, ZoneSummary } from '@/api'
 import type { MapShapeActive, MapShapeKind, MapShapeSaved, Plot } from '@/types'
 import { getPlotTypeText } from '@/utils'
@@ -1017,15 +1017,56 @@ function devicePopup(code: string, g: { name: string; total: number; online: num
   return box
 }
 
-/** 设备无经纬度，按其所属地块中心聚合打点；缺地块位置的设备归入“未定位”不参与绘制。 */
+/** 单台设备弹窗（点位型设备打点用） */
+function deviceSinglePopup(d: any): HTMLElement {
+  const box = document.createElement('div')
+  box.className = 'dev-pop'
+  const head = document.createElement('div')
+  head.className = 'dev-pop-h'
+  head.textContent = `${d.name ?? d.deviceNo}｜${d.status === 'ONLINE' ? '在线' : '离线'}`
+  box.appendChild(head)
+  const row = document.createElement('div')
+  row.className = 'dev-row'
+  const dot = document.createElement('span')
+  dot.className = `dev-st ${d.status === 'ONLINE' ? 'on' : 'off'}`
+  row.appendChild(dot)
+  row.appendChild(document.createTextNode(String(d.type ?? '')))
+  box.appendChild(row)
+  return box
+}
+
+/** 设备打点：有安装坐标的单台打点（点位型设备）；无坐标按所属地块中心聚合；
+ *  可移动设备（拖拉机）用最新 RTK 遥测实时位置；缺地块位置的设备归入"未定位"不参与绘制。 */
 async function loadDevices() {
   if (!map || !deviceLayer) return
   try {
     const res = await iotApi.getDevices({ page: 1, size: 500 })
     const items: any[] = res?.items ?? []
+    // 可移动设备（拖拉机）：用最新 RTK 遥测定实时位置，取不到回退安装坐标/聚合
+    let tractorCoords: { lng: number; lat: number } | undefined
+    const tractor = items.find((d) => d.type === 'AUTO_TRACTOR')
+    if (tractor) {
+      try {
+        const [lngRow, latRow] = await Promise.all([
+          telemetryApi.getLatest({ deviceId: tractor.id, metric: 'rtkLongitude' }),
+          telemetryApi.getLatest({ deviceId: tractor.id, metric: 'rtkLatitude' }),
+        ])
+        const lng = Number(lngRow?.[0]?.value)
+        const lat = Number(latRow?.[0]?.value)
+        if (Number.isFinite(lng) && Number.isFinite(lat)) tractorCoords = { lng, lat }
+      } catch { /* RTK 未上报则走安装坐标或聚合 */ }
+    }
     const byParcel = new Map<string, { total: number; online: number; name: string; devices: { name: string; status: string }[] }>()
+    const markers: any[] = []
     for (const d of items) {
       const code = d.parcelCode ?? d.plotCode
+      const coords = d.type === 'AUTO_TRACTOR' ? tractorCoords : d.installCoords
+      if (coords && Number.isFinite(coords.lng) && Number.isFinite(coords.lat)) {
+        const color = d.status === 'ONLINE' ? '#00e676' : '#ff8a65'
+        const icon = L.divIcon({ className: 'dev-ico', html: `<span class="dev-pin" style="background:${color}">●</span>`, iconSize: [22, 22], iconAnchor: [11, 11] })
+        markers.push(L.marker([coords.lat, coords.lng], { icon }).bindTooltip(`${d.name ?? d.deviceNo}｜${d.status === 'ONLINE' ? '在线' : '离线'}`).bindPopup(deviceSinglePopup(d)))
+        continue
+      }
       if (!code || !parcelCenter.has(code)) continue
       const g = byParcel.get(code) ?? { total: 0, online: 0, name: d.parcelName ?? code, devices: [] as { name: string; status: string }[] }
       g.total += 1
@@ -1033,7 +1074,7 @@ async function loadDevices() {
       g.devices.push({ name: String(d.name ?? d.deviceNo ?? '设备'), status: String(d.status ?? '') })
       byParcel.set(code, g)
     }
-    const markers = [...byParcel.entries()].map(([code, g]) => {
+    const plotMarkers = [...byParcel.entries()].map(([code, g]) => {
       const latlng = parcelCenter.get(code)!
       const color = g.online === g.total ? '#00e676' : g.online > 0 ? '#f3c969' : '#ff8a65'
       const html = `<span class="dev-pin" style="background:${color}">${g.total}</span>`
@@ -1044,7 +1085,7 @@ async function loadDevices() {
         .bindPopup(devicePopup(code, g))
     })
     if (deviceLayer) map.removeLayer(deviceLayer)
-    deviceLayer = L.layerGroup(markers)
+    deviceLayer = L.layerGroup([...markers, ...plotMarkers])
     if (visibleLayers.devices) deviceLayer.addTo(map)
   } catch {
     // 设备拉取失败不影响一张图主体

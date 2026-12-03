@@ -198,6 +198,13 @@
             />
           </el-select>
         </el-form-item>
+        <el-form-item label="安装坐标">
+          <div style="display: flex; gap: 8px; width: 100%">
+            <el-input-number v-model="configForm.installLng" placeholder="经度" :min="-180" :max="180" :precision="6" :step="0.0001" controls-position="right" style="flex: 1" />
+            <el-input-number v-model="configForm.installLat" placeholder="纬度" :min="-90" :max="90" :precision="6" :step="0.0001" controls-position="right" style="flex: 1" />
+          </div>
+          <span class="form-hint">点位型设备（墒情/气象/杀虫灯）登记安装位置；移动设备（拖拉机）留空，由实时遥测定位置</span>
+        </el-form-item>
         <el-form-item label="在线状态" prop="status">
           <el-radio-group v-model="configForm.status">
             <el-radio v-for="item in deviceStatusOptions" :key="item.value" :value="item.value">{{ item.label }}</el-radio>
@@ -739,6 +746,8 @@ const configForm = reactive({
   name: '',
   type: '',
   plotCode: '' as string | undefined,
+  installLng: undefined as number | undefined,
+  installLat: undefined as number | undefined,
   status: 'OFFLINE' as 'ONLINE' | 'OFFLINE',
   protocol: '',
   driverId: '',
@@ -812,6 +821,8 @@ async function openConfig(row: any) {
     name: row.name,
     type: row.type,
     plotCode: row.plotCode || '',
+    installLng: row.installCoords?.lng,
+    installLat: row.installCoords?.lat,
     status: row.status === 'ONLINE' ? 'ONLINE' : 'OFFLINE',
     protocol: '',
     driverId: row.driverId || driver?.driverId || '',
@@ -834,6 +845,7 @@ async function submitConfig() {
       status: configForm.status,
       // 空串是「解绑地块」的明确语义，必须原样发出去，不能转成 undefined
       plotCode: (configForm.plotCode ?? '').trim(),
+      installCoords: configForm.installLng !== undefined && configForm.installLat !== undefined ? { lng: configForm.installLng, lat: configForm.installLat } : null,
       protocol: configForm.protocol,
       driverId: configForm.driverId,
       connection: configProtocol.value?.connectionKind === 'NONE' ? null : connectionInput(configForm.connection)

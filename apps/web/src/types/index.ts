@@ -221,6 +221,7 @@ export interface Device {
   parcelCode?: string;
   parcelName?: string;
   installLocation?: string;
+  installCoords?: { lng: number; lat: number };
   lastOnlineTime?: string;
   firmwareVersion?: string;
   protocol?: string;
