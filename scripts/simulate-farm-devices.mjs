@@ -15,6 +15,8 @@
  */
 
 import { createServer } from "node:net";
+import { createRequire } from "node:module";
+import { readFile } from "node:fs/promises";
 
 const TELEMETRY_URL = (process.env.TELEMETRY_SERVICE_URL ?? "http://127.0.0.1:3004").replace(/\/+$/, "");
 const IOT_URL = (process.env.IOT_SERVICE_URL ?? "http://127.0.0.1:3003").replace(/\/+$/, "");
@@ -198,6 +200,60 @@ async function sweepFieldDevices() {
   }
 }
 
+// ---------- 拖拉机 MQTT 发布（真实农机链路：RTK 遥测 → 拖拉机服务采样 + 点亮在线） ----------
+const TRACTOR_DEVICE_NO = "DZ-T-001";
+const TRACTOR_DEVICE_ID = "device-tractor-001";
+const TRACTOR_PLOT = "511723-000001-02-00005-0000-C";
+const TRACTOR_LNG = 107.421325; // 演示坐标（智耘蜀芯农情中心一带的 RTK 位置）
+const TRACTOR_LAT = 30.982425;
+
+function tractorTelemetry(nowMs) {
+  const jitter = Math.sin(nowMs / 600_000) * 0.00002;
+  return [
+    { deviceId: TRACTOR_DEVICE_ID, metric: "rtkLongitude", value: +(TRACTOR_LNG + jitter).toFixed(7), unit: "°", plotCode: TRACTOR_PLOT, recordedAt: new Date(nowMs).toISOString() },
+    { deviceId: TRACTOR_DEVICE_ID, metric: "rtkLatitude", value: +(TRACTOR_LAT + Math.cos(nowMs / 600_000) * 0.00002).toFixed(7), unit: "°", plotCode: TRACTOR_PLOT, recordedAt: new Date(nowMs).toISOString() },
+    { deviceId: TRACTOR_DEVICE_ID, metric: "rtkHdop", value: +(1.2 + Math.abs(Math.sin(nowMs / 900_000)) * 0.6).toFixed(2), unit: "", plotCode: TRACTOR_PLOT, recordedAt: new Date(nowMs).toISOString() },
+    { deviceId: TRACTOR_DEVICE_ID, metric: "rtkFix", value: 1, unit: "", plotCode: TRACTOR_PLOT, recordedAt: new Date(nowMs).toISOString() },
+  ];
+}
+
+async function startTractorMqtt() {
+  const require = createRequire(new URL("../apps/iot-service/package.json", import.meta.url));
+  const mqtt = require("mqtt");
+  const username = process.env.TRACTOR_MQTT_USERNAME?.trim() || process.env.MQTT_DEVICE_USERNAME?.trim();
+  const password = process.env.TRACTOR_MQTT_PASSWORD ?? process.env.MQTT_DEVICE_PASSWORD;
+  if (!username || !password) {
+    log("DZ-T-001 MQTT 凭据未配置（TRACTOR_MQTT_USERNAME/PASSWORD），跳过拖拉机发布");
+    return null;
+  }
+  const prefix = process.env.MQTT_TOPIC_PREFIX?.trim() || "agri";
+  const tenantId = process.env.TENANT_ID?.trim() || "tenant-demo";
+  const telemetryTopic = `${prefix}/${tenantId}/${TRACTOR_DEVICE_NO}/telemetry`;
+  const presenceTopic = `${prefix}/${tenantId}/${TRACTOR_DEVICE_NO}/presence`;
+  const caPath = process.env.MQTT_CA_PATH?.trim();
+  const client = mqtt.connect(process.env.MQTT_URL?.trim() || "mqtts://127.0.0.1:8883", {
+    clientId: `agri-tractor-sim-${process.pid}`,
+    clean: true,
+    reconnectPeriod: 3000,
+    connectTimeout: 5000,
+    username,
+    password,
+    ...(caPath ? { ca: [await readFile(caPath)], rejectUnauthorized: true } : {}),
+  });
+  client.on("error", (error) => log(`DZ-T-001 MQTT 异常: ${error.message}`));
+  client.on("connect", () => {
+    client.publish(presenceTopic, JSON.stringify({ status: "ONLINE" }), { qos: 1 });
+    log("DZ-T-001 MQTT 已连接，presence=ONLINE");
+  });
+  const timer = setInterval(() => {
+    for (const reading of tractorTelemetry(Date.now())) {
+      client.publish(telemetryTopic, JSON.stringify(reading), { qos: 1 });
+    }
+  }, Number(process.env.SIM_TRACTOR_INTERVAL_MS ?? 10_000));
+  client.on("close", () => log("DZ-T-001 MQTT 连接断开，等待重连"));
+  return async () => { clearInterval(timer); client.end(); };
+}
+
 // ---------- 主流程 ----------
 const HTTP_REPORT_INTERVAL_MS = Number(process.env.SIM_HTTP_INTERVAL_MS ?? 30_000);
 const LORA_INTERVAL_MS = Number(process.env.SIM_LORA_INTERVAL_MS ?? 30_000);
@@ -279,6 +335,9 @@ async function main() {
   loraTimer.unref();
 
   log(`HTTP 传感器间隔 ${HTTP_REPORT_INTERVAL_MS}ms，LoRa 间隔 ${LORA_INTERVAL_MS}ms`);
+
+  // 拖拉机 MQTT 发布（真实农机链路）
+  const stopTractor = await startTractorMqtt();
 
   // 现场网关探活：Modbus 被动设备靠网关周期性确认可达来维持在线（不靠执行指令才点亮）
   const sweepTimer = setInterval(() => void sweepFieldDevices(), Number(process.env.SIM_SWEEP_INTERVAL_MS ?? 15_000));
