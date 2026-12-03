@@ -203,10 +203,26 @@ export function createIotHttpServer(dependencies: IotDependencies = {}): Server 
         read: "device:read",
         write: "device:control",
         callbackPaths: ["/api/v1/device/heartbeat", "/api/v1/telemetry/lora-uplink"],
+        publicPaths: ["/api/v1/internal/devices/activity"],
       });
       if (denied) { send(res, denied.status, null, traceId, denied.message); return; }
+      // 内部接口只靠 x-internal-token 保护，不走用户身份；缺省与 platform-service 同口径
+      if (url.pathname === "/api/v1/internal/devices/activity" && req.method === "POST") {
+        if (req.headers["x-internal-token"]?.toString() !== (process.env.INTERNAL_TOKEN ?? "agri-internal")) { send(res, 401, null, traceId, "内部令牌无效"); return; }
+      }
       // 台账的读写都在这一租户内进行
       const tenantId = tenantOf(req);
+
+      // 设备活动通知（内部）：telemetry-service 收到 HTTP 回调设备上报后回调点亮在线。
+      // HTTP 回调设备不走 MQTT-presence 与拉取通道，只在这里把「上报即在线」口径补齐。
+      if (req.method === "POST" && url.pathname === "/api/v1/internal/devices/activity") {
+        const body = await json(req);
+        const deviceId = text(body.deviceId);
+        if (!deviceId) throw new HttpError("deviceId 不能为空");
+        if (!(await devices.markActive(tenantId, deviceId, new Date().toISOString()))) throw new HttpError("设备不存在", 404);
+        send(res, 200, { deviceId, status: "ONLINE" }, traceId);
+        return;
+      }
 
       if (req.method === "POST" && url.pathname === "/api/v1/device/heartbeat") {
         const body = await json(req);
@@ -226,16 +242,18 @@ export function createIotHttpServer(dependencies: IotDependencies = {}): Server 
         const loraDevices = await devices.list(tenantId, { protocols: ["LORAWAN"] });
         const target = loraDevices.find((item) => {
           const lora = item.binding as LoraBinding | null;
-          return lora && "devEui" in lora && text(lora.devEui) === text(body.devEui);
+          return lora && "devEui" in lora && text(lora.devEui).toLowerCase() === text(body.devEui).toLowerCase();
         });
         if (!target) throw new HttpError("LoRa 设备未在台账登记该 devEui", 404);
         const decoded = decodeLoraUplink(body, { id: target.id, binding: target.binding as LoraBinding });
+        // 上报即在线：数据帧转发成功即点亮设备（不只是 join 事件），扫描器据此判断活跃
         if (decoded.joined) {
           await devices.markActive(tenantId, target.id, new Date().toISOString());
           send(res, 200, { deviceId: target.id, joined: true }, traceId);
           return;
         }
         const forwarded = await (dependencies.forwardLoraUplink ?? defaultForwardLoraUplink)(decoded.fields);
+        if (decoded.fields.length > 0) await devices.markActive(tenantId, target.id, new Date().toISOString());
         send(res, 200, { deviceId: target.id, forwarded }, traceId);
         return;
       }

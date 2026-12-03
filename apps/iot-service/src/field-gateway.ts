@@ -494,6 +494,9 @@ export class FieldGateway {
           const context = await this.context(device);
           client = context.client;
           await this.execute(device, context.client, context.profile, command, commands);
+          // 上报即在线：网关成功与设备交互（写线圈/读反馈/收口回执）即点亮在线，
+          // Modbus 设备不主动上报，平台侧只能从主站交互感知活跃——与 MQTT/拉取口径一致
+          await this.devices.markActive(this.tenantId, device.id, new Date().toISOString()).catch(() => undefined);
         } catch (error) {
           await client?.close().catch(() => undefined);
           this.clients.delete(device.id);

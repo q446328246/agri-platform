@@ -258,6 +258,31 @@ describe("现场协议网关", () => {
     await gateway.stop();
   });
 
+  it("网关成功与设备交互后点亮在线：Modbus 设备不主动上报，从主站交互感知活跃", async () => {
+    const devices = new InMemoryDeviceRepository([]);
+    const pump = await devices.create(DEFAULT_TENANT, {
+      deviceNo: "DZ-P-900",
+      name: "总线式水泵",
+      type: "IRRIGATION_PUMP",
+      status: "OFFLINE",
+      plotCode: "511723-000001-01-00001-0000-5",
+      protocol: "MODBUS_TCP",
+      binding: { host: "10.0.0.9", port: 502, unitId: 3, profile: "WATER_M3", timeoutMs: 2000 },
+    });
+    expect(pump.status).toBe("OFFLINE");
+    const queued = command({ deviceId: pump.id });
+    const channel = makeChannel([queued]);
+    const gateway = new FieldGateway({ devices, fetchImpl: channel.fetchImpl, clientFor: () => new FakeModbus(), now: channel.now });
+
+    await gateway.tick();
+
+    // 台账引用与网关共用：执行成功即翻回在线并刷新 lastSeenAt
+    const after = (await devices.list(DEFAULT_TENANT)).find((item) => item.id === pump.id)!;
+    expect(after.status).toBe("ONLINE");
+    expect(after.lastSeenAt).not.toBe(pump.lastSeenAt);
+    await gateway.stop();
+  });
+
   it("时长判据只看指令里现算的包络，算不出就不碰硬件直接失败", async () => {
     const pump = await pumpDevice();
     const blind = command({ id: "cmd-field-blind", deviceId: pump.id, parameters: { items: [{ materialCode: "UREA", dosage: 5 }] } });

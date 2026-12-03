@@ -657,3 +657,56 @@ describe("MQTT 设备连接配置", () => {
     expect(missingDevice.status).toBe(404);
   });
 });
+
+describe("设备在线状态点亮", () => {
+  it("LoRa 数据帧转发成功即点亮在线，不只是 join 事件", async () => {
+    const devices = new InMemoryDeviceRepository(demoDevices(DEFAULT_TENANT));
+    const base = await start(createIotHttpServer({ devices, forwardLoraUplink: async () => 1 }));
+    const created = await fetch(`${base}/api/v1/devices`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({
+      deviceNo: "DZ-LORA-001", name: "LoRa 墒情站", type: "SOIL_SENSOR", protocol: "LORAWAN",
+      binding: { devEui: "AABBCCDD", profile: "CAYENNE_LPP" },
+    }) });
+    expect(created.status).toBe(201);
+    const uplink = await fetch(`${base}/api/v1/telemetry/lora-uplink`, {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ devEui: "AABBCCDD", payloadHex: "0167ffc9" }), // 信道1温度 -5.5°C
+    });
+    expect(uplink.status).toBe(200);
+    // 数据帧（非 join）也应点亮设备在线
+    const loraDevice = await fetch(`${base}/api/v1/devices?keyword=DZ-LORA-001`);
+    const body = await jsonOf(loraDevice);
+    expect(body.data.items[0]?.status).toBe("ONLINE");
+  });
+
+  it("内部活动端点凭 x-internal-token 点亮设备，错误令牌拒绝", async () => {
+    const devices = new InMemoryDeviceRepository(demoDevices(DEFAULT_TENANT));
+    const base = await start(createIotHttpServer({ devices }));
+    // 建档一台默认 OFFLINE 的回调设备 fresh-offline-1，端点点亮前后状态翻转
+    const created = await fetch(`${base}/api/v1/devices`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({
+      deviceNo: "DZ-ACT-001", name: "活动通知设备", type: "IRRIGATION_VALVE", status: "OFFLINE",
+    }) });
+    expect(created.status).toBe(201);
+    const deviceId = (await jsonOf(created)).data.id as string;
+
+    const noToken = await fetch(`${base}/api/v1/internal/devices/activity`, {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ deviceId }),
+    });
+    expect(noToken.status).toBe(401);
+
+    const ok = await fetch(`${base}/api/v1/internal/devices/activity`, {
+      method: "POST", headers: { "content-type": "application/json", "x-internal-token": "agri-internal" },
+      body: JSON.stringify({ deviceId }),
+    });
+    expect(ok.status).toBe(200);
+    const after = (await devices.list(DEFAULT_TENANT)).find((item) => item.id === deviceId)!;
+    expect(after.status).toBe("ONLINE");
+    expect(after.lastSeenAt).not.toBeNull();
+
+    const unknown = await fetch(`${base}/api/v1/internal/devices/activity`, {
+      method: "POST", headers: { "content-type": "application/json", "x-internal-token": "agri-internal" },
+      body: JSON.stringify({ deviceId: "device-no-such" }),
+    });
+    expect(unknown.status).toBe(404);
+  });
+});

@@ -39,6 +39,16 @@ async function bootstrap(): Promise<void> {
       // 越限事件经本地消息表中继写入共享事件日志，供消息中心等消费方订阅
       const publisher = new EventLogPublisher(new PgEventLogStore(client), { tenantId, traceId: "telemetry-relay", producer: "telemetry" });
       setDefaultPublisher(publisher);
+      // HTTP 回调设备上报后回调 iot-service 点亮在线（best-effort：iot 抖动不影响读数落库）
+      const iotUrl = process.env.IOT_SERVICE_URL ?? "http://127.0.0.1:3003";
+      const onDeviceReport = (deviceId: string): void => {
+        void fetch(`${iotUrl}/api/v1/internal/devices/activity`, {
+          method: "POST",
+          headers: { "content-type": "application/json", "x-internal-token": process.env.INTERNAL_TOKEN ?? "agri-internal", "x-tenant-id": tenantId },
+          body: JSON.stringify({ deviceId }),
+          signal: AbortSignal.timeout(2000),
+        }).catch(() => undefined);
+      };
       const dependencies: TelemetryDependencies = {
         readings: new SqlReadingRepository(client, { latestMode: process.env.TELEMETRY_LATEST_MODE === "timescale" ? "timescale" : "raw" }),
         alerts: new SqlAlertRepository(client),
@@ -52,6 +62,7 @@ async function bootstrap(): Promise<void> {
         db: client,
         tenantId,
         publishEvents: process.env.TELEMETRY_PUBLISH_EVENTS === "true",
+        onDeviceReport,
       };
       const server = createTelemetryHttpServer(dependencies);
       server.listen(port, "127.0.0.1", () => logger.info("telemetry-service HTTP 已启动（SQL 持久化）", { port }));

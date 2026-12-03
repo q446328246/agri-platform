@@ -50,6 +50,11 @@ export interface TelemetryDependencies {
   tenantId?: string;
   /** 遥测越限/虫情事件可选发布；缺省不发布，保持仅落库 */
   publishEvents?: boolean;
+  /**
+   * 设备上报活动通知：HTTP 回调设备（不经过 MQTT/拉取/LoRa 通道）上报成功后回调，
+   * 由上层点亮设备在线状态；缺省不通知，内存/单测场景不受影响。
+   */
+  onDeviceReport?: (deviceId: string) => void | Promise<void>;
 }
 
 function send<T>(res: ServerResponse, status: number, data: T | null, traceId: string, message = ""): void {
@@ -481,7 +486,7 @@ export function createTelemetryHttpServer(dependencies?: TelemetryDependencies):
           ...(flags.length > 0 ? { qualityFlags: flags } : {}),
         };
         const applicable = flags.length > 0 ? [] : await rules.findEnabled(metric, input.plotCode);
-        const persistReport = async (tx?: unknown): Promise<{ reading: Reading; alert: TelemetryAlert | null }> => {
+        const persistReport = async (tx?: unknown): Promise<{ reading: Reading; inserted: boolean; alert: TelemetryAlert | null }> => {
           const { reading, inserted } = await readings.createIdempotent(tx, input);
           let alert: TelemetryAlert | null = null;
           // 幂等去重（A2）：MQTT QoS 1/2 重投、断网补传会重复上报，
@@ -540,12 +545,16 @@ export function createTelemetryHttpServer(dependencies?: TelemetryDependencies):
               }
             }
           }
-          return { reading, alert };
+          return { reading, inserted, alert };
         };
         // SQL 模式必须把读数、告警/质量日志与 outbox 绑到同一事务；任一写入失败全部回滚，重试才能重新生成副作用
         const result = db && dependencies.outbox
           ? await db.$transaction((tx) => persistReport(tx))
           : await persistReport();
+        // 上报即在线：HTTP 回调设备点亮在线状态（best-effort，内部服务抖动不影响读数落库）
+        if (result.inserted && dependencies?.onDeviceReport) {
+          void Promise.resolve(dependencies.onDeviceReport(result.reading.deviceId)).catch(() => undefined);
+        }
         send(res, 201, result, traceId);
         return;
       }

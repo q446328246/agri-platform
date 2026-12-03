@@ -113,3 +113,42 @@ describe("遥测服务 HTTP 接口", () => {
     });
   });
 });
+
+describe("设备上报活动通知", () => {
+  it("HTTP 回调设备上报成功即回调 onDeviceReport，带 deviceId；重复上报不重复回调", async () => {
+    const readings = new InMemoryReadingRepository();
+    const alerts = new InMemoryAlertRepository();
+    const notified: string[] = [];
+    const server = createTelemetryHttpServer({ readings, alerts, onDeviceReport: (deviceId) => { notified.push(deviceId); } });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const { port } = server.address() as AddressInfo;
+    const base = `http://127.0.0.1:${port}`;
+    try {
+      const firstRecordedAt = new Date().toISOString();
+      const secondRecordedAt = new Date(Date.now() + 60_000).toISOString();
+      const first = await send(base, "POST", "/api/v1/telemetry/report", {
+        deviceId: "device-callback-001", metric: "soilMoisture", value: 30, unit: "%",
+        recordedAt: firstRecordedAt,
+      });
+      expect(first.status).toBe(201);
+      // 上报即在线：回调设备上报即通知，点亮由 iot-service 内部端点完成
+      expect(notified).toEqual(["device-callback-001"]);
+      // 新读数即新一次活跃（不同时间戳的两条读数都通知，与 markActive 刷新 lastSeenAt 同口径）
+      const second = await send(base, "POST", "/api/v1/telemetry/report", {
+        deviceId: "device-callback-001", metric: "soilMoisture", value: 31, unit: "%",
+        recordedAt: secondRecordedAt,
+      });
+      expect(second.status).toBe(201);
+      expect(notified).toEqual(["device-callback-001", "device-callback-001"]);
+      // 幂等去重：同一读数（同时间戳）重投不再通知
+      const replay = await send(base, "POST", "/api/v1/telemetry/report", {
+        deviceId: "device-callback-001", metric: "soilMoisture", value: 31, unit: "%",
+        recordedAt: secondRecordedAt,
+      });
+      expect(replay.status).toBe(201);
+      expect(notified).toEqual(["device-callback-001", "device-callback-001"]);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+});
