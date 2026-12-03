@@ -36,10 +36,10 @@ export interface IotDependencies {
   mqttProvisioner?: MqttDeviceProvisioner;
   mqttCaPath?: string;
   /** LoRa 上行转发到遥测服务的注入点（测试替换；缺省打 TELEMETRY_SERVICE_URL 的 report 契约） */
-  forwardLoraUplink?: (fields: Array<{ metric: string; value: number; unit?: string; recordedAt: string }>) => Promise<number>;
+  forwardLoraUplink?: (deviceId: string, fields: Array<{ metric: string; value: number; unit?: string; recordedAt: string }>) => Promise<number>;
 }
 
-async function defaultForwardLoraUplink(fields: Array<{ metric: string; value: number; unit?: string; recordedAt: string }>): Promise<number> {
+async function defaultForwardLoraUplink(deviceId: string, fields: Array<{ metric: string; value: number; unit?: string; recordedAt: string }>): Promise<number> {
   if (fields.length === 0) return 0;
   const base = (process.env.TELEMETRY_SERVICE_URL ?? "http://127.0.0.1:3004").replace(/\/+$/, "");
   const headers = { "content-type": "application/json", "x-tenant-id": process.env.TENANT_ID ?? "tenant-demo", ...(process.env.DEVICE_CALLBACK_TOKEN ? { "x-device-token": process.env.DEVICE_CALLBACK_TOKEN } : {}) };
@@ -48,12 +48,17 @@ async function defaultForwardLoraUplink(fields: Array<{ metric: string; value: n
     const response = await fetch(`${base}/api/v1/telemetry/report`, {
       method: "POST",
       headers,
-      body: JSON.stringify(field),
+      body: JSON.stringify({ deviceId, ...field }),
       signal: AbortSignal.timeout(5000),
     });
     if (response.ok) forwarded += 1;
+    else logForwardFailure(response.status, field.metric);
   }
   return forwarded;
+}
+
+function logForwardFailure(status: number, metric: string): void {
+  console.warn(`[lora-uplink] 遥测转发被拒 ${status}（metric=${metric}），检查 DEVICE_CALLBACK_TOKEN 与遥测服务可达性`);
 }
 
 function send<T>(res: ServerResponse, status: number, data: T | null, traceId: string, message = ""): void {
@@ -252,7 +257,7 @@ export function createIotHttpServer(dependencies: IotDependencies = {}): Server 
           send(res, 200, { deviceId: target.id, joined: true }, traceId);
           return;
         }
-        const forwarded = await (dependencies.forwardLoraUplink ?? defaultForwardLoraUplink)(decoded.fields);
+        const forwarded = await (dependencies.forwardLoraUplink ?? defaultForwardLoraUplink)(decoded.deviceId, decoded.fields);
         if (decoded.fields.length > 0) await devices.markActive(tenantId, target.id, new Date().toISOString());
         send(res, 200, { deviceId: target.id, forwarded }, traceId);
         return;
