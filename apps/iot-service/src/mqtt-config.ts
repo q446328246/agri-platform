@@ -70,7 +70,11 @@ function validateBrokerUrl(value: unknown): string {
 
 function validateCertificate(value: unknown, required: boolean): string {
   if (value === undefined || value === null || value === "") {
-    if (required) throw new Error("mqtts 连接需上传 CA 证书");
+    if (required) {
+      // 部署已配平台默认 CA（MQTT_CA_PATH）时，设备配置允许留空——连接回落平台默认证书
+      if (!(process.env.MQTT_CA_PATH ?? "").trim()) throw new Error("mqtts 连接需上传 CA 证书");
+      return "";
+    }
     return "";
   }
   if (typeof value !== "string") throw new Error("CA 证书需为 PEM 文本");
