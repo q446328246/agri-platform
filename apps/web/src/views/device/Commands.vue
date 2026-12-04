@@ -197,10 +197,16 @@
       <el-divider content-position="left">新增授权</el-divider>
       <el-form :inline="true" label-width="80px">
         <el-form-item label="设备">
-          <el-input v-model="authForm.deviceId" placeholder="留空 = 全部设备" clearable style="width: 180px" />
+          <el-select v-model="authForm.deviceId" placeholder="留空 = 全部设备" filterable clearable style="width: 220px">
+            <el-option label="全部设备" value="" />
+            <el-option v-for="item in authDeviceOptions" :key="item.id" :label="item.name || item.id" :value="item.id" />
+          </el-select>
         </el-form-item>
         <el-form-item label="地块">
-          <el-input v-model="authForm.plotCode" placeholder="留空 = 全部地块" clearable style="width: 160px" />
+          <el-select v-model="authForm.plotCode" placeholder="留空 = 全部地块" filterable clearable style="width: 220px">
+            <el-option label="全部地块" value="" />
+            <el-option v-for="item in authPlotOptions" :key="item.parcelCode" :label="`${item.parcelName}（${item.parcelCode}）`" :value="item.parcelCode" />
+          </el-select>
         </el-form-item>
         <el-form-item label="授权窗口" required>
           <el-date-picker
@@ -228,7 +234,7 @@
 import { computed, onMounted, reactive, ref } from 'vue'
 import { useRoute } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { controlApi, type ControlAuthorization } from '@/api'
+import { controlApi, iotApi, plotApi, type ControlAuthorization } from '@/api'
 import { useUserStore } from '@/stores'
 import {
   formatDateTime,
@@ -449,6 +455,26 @@ const authForm = reactive<{ deviceId: string; plotCode: string; range: [string, 
   range: null,
   note: ''
 })
+// 设备/地块下拉选项：首次打开授权弹窗时拉取并缓存
+const authDeviceOptions = ref<Array<{ id: string; name?: string }>>([])
+const authPlotOptions = ref<Array<{ parcelCode: string; parcelName: string }>>([])
+let authOptionsLoaded = false
+
+async function loadAuthOptions() {
+  if (authOptionsLoaded) return
+  authOptionsLoaded = true
+  try {
+    const [devices, plots] = await Promise.all([
+      iotApi.getDevices({ size: 200 }),
+      plotApi.getList({ page: 1, pageSize: 200 }),
+    ])
+    authDeviceOptions.value = (devices.items ?? []).map((item) => ({ id: item.id, name: item.name }))
+    authPlotOptions.value = (plots.items ?? []).map((item) => ({ parcelCode: item.parcelCode, parcelName: item.name }))
+  } catch {
+    authDeviceOptions.value = []
+    authPlotOptions.value = []
+  }
+}
 
 async function loadAuthorizations() {
   authLoading.value = true
@@ -468,6 +494,7 @@ function openAuthorizations() {
   authForm.note = ''
   authVisible.value = true
   void loadAuthorizations()
+  void loadAuthOptions()
 }
 
 async function submitAuthorization() {
