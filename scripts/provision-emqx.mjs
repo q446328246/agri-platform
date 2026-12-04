@@ -205,6 +205,7 @@ const aclUsers = [
     rules: [
       { action: "publish", permission: "allow", topic: `${topicPrefix}/${tenantId}/${device.deviceNo}/telemetry` },
       { action: "publish", permission: "allow", topic: `${topicPrefix}/${tenantId}/${device.deviceNo}/receipt` },
+      { action: "publish", permission: "allow", topic: `${topicPrefix}/${tenantId}/${device.deviceNo}/presence` },
       { action: "subscribe", permission: "allow", topic: `${topicPrefix}/${tenantId}/${device.deviceNo}/command` },
     ],
   })),
