@@ -4,11 +4,7 @@ import { gcj02ToWgs84, wgs84ToGcj02 } from '@/utils/gcj02'
 /**
  * 底图切换共享模块：一张图驾驶舱与弹出页面（地块详情/边界绘制/片区/导航）共用同一套
  * 底图选项、瓦片源、GCJ-02 显示投影与 localStorage 持久化，保证各处选择互通。
- * 天地图影像在乡村区域分辨率有限，Esri World Imagery 通常更清晰且同为 WGS84 无偏移；
- * 高德影像与手机地图同源（路网/注记密、更新快），但用 GCJ-02 加密坐标，须经显示层投影转换；
- * 谷歌影像经农场中心同号瓦片目视比对确认 WGS84 无偏移，且本区域原生瓦片实测可达 22 级
- * （Esri/高德/天地图原生仅 18 级，19 级起为占位瓦片），深度放大最清晰；
- * 高清影像上叠加天地图中文注记（cia），地名可读性不丢。
+ * 天地图影像默认底图；高德影像用 GCJ-02 加密坐标，须经显示层投影转换。
  * 另支持自定义 XYZ 影像源（无人机正射/本地瓦片服务），原生与显示级别可配置到 24 级。
  */
 export type BaseMapKey = 'tdt-img' | 'esri-img' | 'google-img' | 'amap-img' | 'tdt-vec' | 'custom'
@@ -93,7 +89,7 @@ export function baseMapNativeZoom(key: BaseMapKey): number {
   return key === 'google-img' ? 22 : 18
 }
 
-// 公共源瓦片原生最高 18 级，地图允许放到 22 级（18 级以上放大渲染），便于精确对齐地块边界顶点
+// 公共源瓦片原生最高 18 级（谷歌 22 级），地图允许放到 22 级（18 级以上放大渲染），便于精确对齐地块边界顶点
 const tileOptions = { subdomains: ['0', '1', '2', '3', '4', '5', '6', '7'], maxZoom: MAP_MAX_ZOOM, maxNativeZoom: 18 }
 
 function createTiandituTiles(layer: string) {
