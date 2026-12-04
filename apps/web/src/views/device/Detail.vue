@@ -41,7 +41,7 @@
             <h4>协议与连接参数</h4>
             <p class="section-hint">{{ protocol?.description || '当前设备使用的协议连接配置；密码与证书只显示配置状态，不回显内容。' }}</p>
           </div>
-          <el-tag v-if="protocol" effect="plain">{{ protocol.connectionKind }}</el-tag>
+          <el-tag v-if="protocol" effect="plain">{{ connectionKindLabel(protocol.connectionKind) }}</el-tag>
         </div>
         <el-alert v-if="catalogueError" :title="catalogueError" type="warning" show-icon class="mb-16" />
         <el-table :data="parameterRows" border stripe size="small" empty-text="该协议无需额外连接参数">
@@ -81,7 +81,7 @@
           </el-table-column>
           <el-table-column label="质量标记" min-width="140">
             <template #default="{ row }">
-              <el-tag v-if="row.qualityFlags?.length" v-for="flag in row.qualityFlags" :key="flag" type="danger" size="small" effect="plain" class="mr-4">{{ flag }}</el-tag>
+              <el-tag v-if="row.qualityFlags?.length" v-for="flag in row.qualityFlags" :key="flag" type="danger" size="small" effect="plain" class="mr-4">{{ telemetryQualityFlagLabel(flag) }}</el-tag>
               <span v-else>正常</span>
             </template>
           </el-table-column>
@@ -143,6 +143,7 @@ import {
   getDeviceStatusType
 } from '@/utils'
 import { deviceTypeLabel } from '@/utils/device'
+import { connectionKindLabel, metricLabel, telemetryQualityFlagLabel } from '@/utils/metric'
 
 interface DeviceRecord {
   id: string
@@ -203,7 +204,8 @@ const runtimeLabel = computed(() => {
     DEVICE_CALLBACK: '设备主动回调',
     FIELD_GATEWAY: '现场网关接入',
     MQTT_BROKER: 'MQTT Broker 接入',
-    PLC_DRIVER: 'PLC 驱动接入'
+    PLC_DRIVER: 'PLC 驱动接入',
+    NONE: '无主动连接'
   }
   return protocol.value ? labels[protocol.value.runtime] ?? protocol.value.runtime : ''
 })
@@ -230,29 +232,6 @@ const parameterRows = computed(() => {
     value: parameterValue(parameter, connection)
   }))
 })
-
-const metricLabels: Record<string, string> = {
-  airTemperature: '空气温度',
-  airHumidity: '空气湿度',
-  soilMoisture: '土壤含水率',
-  soilTemperature: '土壤温度',
-  soilPh: '土壤 pH 值',
-  soilEc: '土壤 EC',
-  lightIntensity: '光照强度',
-  co2Concentration: 'CO₂ 浓度',
-  windSpeed: '风速',
-  windDirection: '风向',
-  rainfall: '降雨量',
-  batteryLevel: '电池电量',
-  signalStrength: '信号强度',
-  canopyCoverage: '苗情覆盖度',
-  pestCount: '虫口密度',
-  diseaseIndex: '病情指数'
-}
-
-function metricLabel(metric: string): string {
-  return metricLabels[metric] ?? metric
-}
 
 function displayConnectionValue(key: string, raw: unknown, connection: Record<string, unknown>): string {
   const suffix = key.charAt(0).toUpperCase() + key.slice(1)

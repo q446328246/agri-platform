@@ -309,7 +309,7 @@
               <el-table-column label="级别" width="100">
                 <template #default="{ row }"><el-tag :type="alertLevelTag(row.level)" size="small">{{ row.level }}</el-tag></template>
               </el-table-column>
-              <el-table-column prop="metric" label="指标" width="160" />
+              <el-table-column label="指标" width="160"><template #default="{ row }">{{ metricLabel(row.metric) }}</template></el-table-column>
               <el-table-column prop="message" label="告警内容" min-width="240" />
               <el-table-column prop="plotCode" label="地块编码" min-width="200" />
               <el-table-column prop="deviceId" label="设备" width="150" />
@@ -528,6 +528,7 @@ import { TooltipComponent, LegendComponent, GridComponent } from 'echarts/compon
 import { operationApi, plotApi, telemetryApi } from '@/api'
 import { useUserStore } from '@/stores'
 import { formatDateTime } from '@/utils'
+import { metricLabel as sharedMetricLabel } from '@/utils/metric'
 import { baseMapCrs, baseMapMaxZoom, createBaseLayer, readStoredBaseMap } from '@/utils/basemap'
 import type { PestEvent, TelemetryAlert, TelemetryHistoryPoint, TelemetryRule, TelemetryRuleInput, GrowthStage, GrowthStageInput, GrowthGrid, PestStats, PestTrendPoint, GovernanceStatus, DisasterRecord, DisasterStats, DisasterType, DisasterStatus, DisasterSeverity } from '@/api'
 
@@ -576,7 +577,7 @@ const seedlingMetricOptions = [
   { label: '均匀度', value: 'uniformity', unit: '%' },
 ]
 const seedlingMetrics = seedlingMetricOptions.map((item) => item.value)
-const metricLabel = (metric: string): string => metricOptions.find((item) => item.value === metric)?.label ?? metric
+const metricLabel = (metric: string): string => metricOptions.find((item) => item.value === metric)?.label ?? sharedMetricLabel(metric)
 
 /** 生育期目录（开发方案 6.2）：出苗→分蘖→拔节→抽穗→灌浆→成熟，stage 存编码，顺序即时间轴顺序 */
 const growthStageOptions = [

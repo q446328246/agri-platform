@@ -42,7 +42,7 @@
       <el-table v-loading="qualityLoading" :data="qualityLogs" size="small" border max-height="320" empty-text="暂无质量异常记录">
         <el-table-column prop="deviceId" label="设备" min-width="140" show-overflow-tooltip />
         <el-table-column label="指标" width="140">
-          <template #default="{ row }">{{ metricLabels.get(row.metric) ?? row.metric }}</template>
+          <template #default="{ row }">{{ metricLabel(row.metric) }}</template>
         </el-table-column>
         <el-table-column label="读数" width="120" align="right">
           <template #default="{ row }">{{ row.value }} {{ row.unit }}</template>
@@ -73,29 +73,10 @@ import { LineChart } from 'echarts/charts'
 import { TooltipComponent, LegendComponent, GridComponent } from 'echarts/components'
 import { iotApi, telemetryApi } from '@/api'
 import { formatDateTime } from '@/utils'
+import { metricLabel, telemetryQualityFlagLabel } from '@/utils/metric'
 import type { TelemetryHistoryPoint, TelemetryQualityFlag, TelemetryQualityLog } from '@/api'
 
 use([CanvasRenderer, LineChart, TooltipComponent, LegendComponent, GridComponent])
-
-const metricLabels = new Map([
-  ['water_meter', '累计用水量'],
-  ['flowRate', '瞬时流量'],
-  ['outletPressure', '出口压力'],
-  ['motorCurrent', '电机电流'],
-  ['voltage', '电压'],
-  ['motorTemperature', '电机温度'],
-  ['vibration', '振动'],
-  ['pumpSpeed', '泵速'],
-  ['airTemperature', '空气温度'],
-  ['airHumidity', '空气湿度'],
-  ['soilMoisture', '土壤湿度'],
-  ['soilPh', '土壤pH值'],
-  ['soilEc', '土壤EC'],
-  ['lightIntensity', '光照强度'],
-  ['co2Concentration', 'CO₂浓度'],
-  ['windSpeed', '风速'],
-  ['rainfall', '降雨量'],
-])
 
 interface TelemetryReading {
   metric: string
@@ -121,11 +102,11 @@ let timer: number | null = null
 
 const chartOption = computed(() => ({
   tooltip: { trigger: 'axis' },
-  legend: { data: [metricLabels.get(selectedMetric.value) ?? selectedMetric.value], bottom: 0 },
+  legend: { data: [metricLabel(selectedMetric.value)], bottom: 0 },
   grid: { left: '3%', right: '4%', bottom: '15%', containLabel: true },
   xAxis: { type: 'category', boundaryGap: false, data: historyTimes.value },
   yAxis: { type: 'value' },
-  series: [{ name: metricLabels.get(selectedMetric.value) ?? selectedMetric.value, type: 'line', smooth: true, data: historyValues.value }]
+  series: [{ name: metricLabel(selectedMetric.value), type: 'line', smooth: true, data: historyValues.value }]
 }))
 
 async function updateLatest() {
@@ -139,7 +120,7 @@ async function updateLatest() {
     }
     monitorData.value = [...latestByMetric.values()].map((reading) => ({
       metric: reading.metric,
-      name: metricLabels.get(reading.metric) ?? reading.metric,
+      name: metricLabel(reading.metric),
       value: reading.value,
       unit: reading.unit,
       status: flagged.has(reading.metric) ? 'abnormal' : 'normal',
@@ -203,7 +184,7 @@ const qualityFlagOptions: Array<{ value: TelemetryQualityFlag; label: string }> 
   { value: 'TIMESTAMP_ANOMALY', label: '时间戳异常' },
 ]
 function qualityFlagLabel(flag: TelemetryQualityFlag): string {
-  return qualityFlagOptions.find((opt) => opt.value === flag)?.label ?? flag
+  return telemetryQualityFlagLabel(flag)
 }
 const qualityLogs = ref<TelemetryQualityLog[]>([])
 const qualityLoading = ref(false)
