@@ -224,7 +224,7 @@ const userStore = useUserStore()
 // ---------- 图层与底图状态 ----------
 type LayerKey = 'devices' | 'fields' | 'zones'
 const visibleLayers = reactive<Record<LayerKey, boolean>>({ devices: true, fields: true, zones: true })
-// 机耕道常显（无开关），lineState 恒 true；水/电/网线可切换
+// 机耕道与水/电/网线同口径可开关；绘制入口常驻，默认显示
 const lineState = reactive<Record<LineCat | 'ROAD', boolean>>({ WATER: true, ELECTRIC: true, NET: true, ROAD: true })
 const layerOpen = ref(false)
 const menuCollapsed = ref(false)
@@ -556,7 +556,6 @@ function onCustomUpdated() {
 }
 
 function toggleLine(cat: LineCat | 'ROAD') {
-  if (cat === 'ROAD') return // 机耕道常显，不给关闭开关
   lineState[cat] = !lineState[cat]
   if (!map || !lineLayers[cat]) return
   lineState[cat] ? lineLayers[cat].addTo(map) : map.removeLayer(lineLayers[cat])
@@ -613,7 +612,7 @@ async function handleShapeSaved(saved: MapShapeSaved) {
     await loadLines()
     const line = infraLines.value.find((item) => item.lineCode === saved.code)
     const cat = line ? categorize(line.lineType) : 'ROAD'
-    if (cat !== 'ROAD' && !lineState[cat]) toggleLine(cat)
+    if (!lineState[cat]) toggleLine(cat)
     return
   }
   if (saved.kind === 'plot') {
@@ -740,7 +739,7 @@ function lineDraftPoints(line: InfraLine): [number, number][] {
 /** 进入管线改走向：先保证同类图层可见，否则改完看不到效果 */
 function editLineOnMap(line: InfraLine) {
   const cat = categorize(line.lineType)
-  if (cat !== 'ROAD' && !lineState[cat]) toggleLine(cat)
+  if (!lineState[cat]) toggleLine(cat)
   map?.closePopup()
   // 列表浮层压住右半屏，不收起来的话线和拖拽手柄都落在面板底下点不到
   openPanels.value = []
@@ -757,7 +756,7 @@ function editLineOnMap(line: InfraLine) {
 function locateLine(line: InfraLine) {
   if (!map) return
   const cat = categorize(line.lineType)
-  if (cat !== 'ROAD' && !lineState[cat]) toggleLine(cat)
+  if (!lineState[cat]) toggleLine(cat)
   const points = lineDraftPoints(line).map(([lng, lat]) => [lat, lng] as [number, number])
   if (points.length < 2) return
   const bounds = L.latLngBounds(points)
@@ -819,8 +818,7 @@ function renderLines(list: InfraLine[]) {
   for (const key of ['WATER', 'ELECTRIC', 'NET', 'ROAD'] as const) {
     if (lineLayers[key]) map.removeLayer(lineLayers[key])
     lineLayers[key] = L.layerGroup(buckets[key])
-    const on = key === 'ROAD' ? true : lineState[key as LineCat]
-    if (on) lineLayers[key].addTo(map)
+    if (lineState[key]) lineLayers[key].addTo(map)
   }
 }
 
