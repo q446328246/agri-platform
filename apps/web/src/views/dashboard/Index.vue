@@ -104,6 +104,15 @@
         >
           <i :style="{ background: catColor(cat.key) }"></i>{{ cat.label }}
         </button>
+        <button
+          class="legend-chip"
+          :class="{ off: !lineState.ROAD }"
+          type="button"
+          title="机耕道图层"
+          @click="toggleLine('ROAD')"
+        >
+          <i :style="{ background: roadColor }"></i>机耕道
+        </button>
       </div>
     </div>
 
