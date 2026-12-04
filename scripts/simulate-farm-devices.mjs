@@ -113,7 +113,7 @@ function cayenneFrame(temperatureC, moisturePercent) {
     Buffer.from([0x01, 0x67, temp >> 8, temp & 0xff]), // 信道1 温度
     Buffer.from([0x03, 0x01, moistureRaw >> 8, moistureRaw & 0xff]), // 信道3 墒情
   ]);
-  const frame = Buffer.concat([Buffer.from([0x01]), pdu]);
+  const frame = pdu;
   const crc = crc16Modbus(frame);
   return Buffer.concat([frame, Buffer.from([crc & 0xff, (crc >> 8) & 0xff])]).toString("hex");
 }
