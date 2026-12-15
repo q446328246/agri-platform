@@ -401,6 +401,22 @@ function handleCreate() {
 async function submitCreate() {
   if (!createForm.name.trim() || !createForm.plotCode.trim()) { ElMessage.warning('请填写任务名称和地块编码'); return }
   if (createForm.scheduledEndAt && (!createForm.scheduledAt || createForm.scheduledEndAt <= createForm.scheduledAt)) { ElMessage.warning('计划结束时间必须晚于开始时间'); return }
+  // 排程预防：绑定设备已有在册（未结束）任务时先穿透确认，避免多机/多任务叠加撞期
+  const deviceId = createForm.deviceId.trim()
+  if (deviceId) {
+    try {
+      const queue = await operationApi.getTaskQueue(deviceId)
+      const pending = (queue.items ?? []).filter((t: any) => t.status === 'PENDING' || t.status === 'RUNNING')
+      if (pending.length > 0) {
+        const names = pending.map((t: any) => `「${t.name}」（${t.status === 'RUNNING' ? '执行中' : '待执行'}）`).join('、')
+        try {
+          await ElMessageBox.confirm(`设备已有在册任务：${names}。确认仍要叠加排程？`, '排程冲突确认', { type: 'warning', confirmButtonText: '确认叠加', cancelButtonText: '取消' })
+        } catch {
+          return
+        }
+      }
+    } catch { /* 队列查询失败不阻断建档 */ }
+  }
   creating.value = true
   try {
     // 空/空白设备号是「不绑设备」，整键从请求体去掉（服务端按选填非空串校验）
