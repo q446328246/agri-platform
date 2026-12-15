@@ -130,6 +130,13 @@
       @clear-measure="measureTool?.clear()"
     />
 
+    <!-- 移动设备碰撞告警：两拖拉机距离 < 30m 黄色预警、< 10m 红色危险 -->
+    <div v-if="collisionAlert && !bigScreen" class="collision-alert" :class="collisionAlert.level">
+      <span class="collision-ico">⚠</span>
+      <span class="collision-text">{{ collisionAlert.level === 'danger' ? '碰撞危险：' : '接近预警：' }}{{ collisionAlert.name }} 距离过近（{{ collisionAlert.level === 'danger' ? '<10m' : '<30m' }}）</span>
+      <button v-if="collisionAlert.level === 'danger' && canControl" class="collision-estop" type="button" @click="estopBoth">急停全部</button>
+    </div>
+
     <!-- 测距/测面：临时层 + 实时 tooltip，不入库；底图重建时随 map 句柄自动复位 -->
     <MapMeasure ref="measureTool" :map="mapHandle" @active-change="measureMode = $event" />
 
@@ -211,7 +218,7 @@ import { useRouter } from 'vue-router'
 import L from 'leaflet'
 import 'leaflet/dist/leaflet.css'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { iotApi, messageApi, plotApi, telemetryApi, weatherApi, zoneApi } from '@/api'
+import { controlApi, iotApi, messageApi, plotApi, telemetryApi, weatherApi, zoneApi } from '@/api'
 import type { InfraLine, InfraLineType, ZoneSummary } from '@/api'
 import type { MapShapeActive, MapShapeKind, MapShapeSaved, Plot } from '@/types'
 import { getPlotTypeText } from '@/utils'
@@ -381,6 +388,28 @@ function toggleGroup(title: string) {
 function allowed(perm?: string | string[]): boolean {
   const required = Array.isArray(perm) ? perm : [perm]
   return required.every((code) => !code || checkPermission(userStore.permissions, code))
+}
+
+/** 可下发控制指令（急停按钮显隐） */
+const canControl = computed(() => allowed('device:control'))
+
+/** 碰撞危险一键急停：对告警涉及的拖拉机逐台下急停指令（平台侧确认，人工兜底） */
+async function estopBoth() {
+  const alert = collisionAlert.value
+  if (!alert) return
+  const ids = alert.id.split('|')
+  try {
+    await Promise.all(ids.map((id) => controlApi.sendCommand({
+      deviceId: id,
+      type: 'ESTOP',
+      reason: '平台检测到移动设备碰撞危险，人工确认急停',
+      idempotencyKey: `estop-${id}-${Date.now()}`,
+    })))
+    ElMessage.success('急停指令已下发')
+    collisionAlert.value = null
+  } catch (error) {
+    ElMessage.error(`急停下发失败：${error instanceof Error ? error.message : '未知错误'}`)
+  }
 }
 
 // ---------- 快捷入口簇（A2）：高频业务一键直达 ----------
@@ -1049,25 +1078,13 @@ async function loadDevices() {
   try {
     const res = await iotApi.getDevices({ page: 1, size: 500 })
     const items: any[] = res?.items ?? []
-    // 可移动设备（拖拉机）：用最新 RTK 遥测定实时位置，取不到回退安装坐标/聚合
-    let tractorCoords: { lng: number; lat: number } | undefined
-    const tractor = items.find((d) => d.type === 'AUTO_TRACTOR')
-    if (tractor) {
-      try {
-        const [lngRow, latRow] = await Promise.all([
-          telemetryApi.getLatest({ deviceId: tractor.id, metric: 'rtkLongitude' }),
-          telemetryApi.getLatest({ deviceId: tractor.id, metric: 'rtkLatitude' }),
-        ])
-        const lng = Number(lngRow?.[0]?.value)
-        const lat = Number(latRow?.[0]?.value)
-        if (Number.isFinite(lng) && Number.isFinite(lat)) tractorCoords = { lng, lat }
-      } catch { /* RTK 未上报则走安装坐标或聚合 */ }
-    }
     const byParcel = new Map<string, { total: number; online: number; name: string; devices: { name: string; status: string }[] }>()
     const markers: any[] = []
     for (const d of items) {
+      // 可移动设备（拖拉机）由 loadMovingDevices 的 RTK 层打点，这里只打固定坐标设备
+      if (d.type === 'AUTO_TRACTOR') continue
       const code = d.parcelCode ?? d.plotCode
-      const coords = d.type === 'AUTO_TRACTOR' ? tractorCoords : d.installCoords
+      const coords = d.installCoords
       if (coords && Number.isFinite(coords.lng) && Number.isFinite(coords.lat)) {
         const color = d.status === 'ONLINE' ? '#00e676' : '#ff8a65'
         const icon = L.divIcon({ className: 'dev-ico', html: `<span class="dev-pin" style="background:${color}">●</span>`, iconSize: [22, 22], iconAnchor: [11, 11] })
@@ -1097,6 +1114,100 @@ async function loadDevices() {
   } catch {
     // 设备拉取失败不影响一张图主体
   }
+}
+
+/** 移动设备（拖拉机）实时打点层：最新 RTK 位置 + 碰撞告警。
+ *  位置 10 秒刷新；两两距离 < 30m 黄色预警、< 10m 红色危险并推送消息。 */
+const movingLayer = ref<any>(null)
+const collisionAlert = ref<{ id: string; name: string; deviceId: string; plotCode: string; level: 'warning' | 'danger' } | null>(null)
+let movingTimer: ReturnType<typeof setInterval> | undefined
+
+/** Haversine 距离（米） */
+function distanceMeters(a: [number, number], b: [number, number]): number {
+  const R = 6371000
+  const rad = (d: number) => (d * Math.PI) / 180
+  const dLat = rad(b[0] - a[0])
+  const dLng = rad(b[1] - a[1])
+  const h = Math.sin(dLat / 2) ** 2 + Math.cos(rad(a[0])) * Math.cos(rad(b[0])) * Math.sin(dLng / 2) ** 2
+  return 2 * R * Math.asin(Math.sqrt(h))
+}
+
+async function loadMovingDevices() {
+  if (!map) return
+  try {
+    const res = await iotApi.getDevices({ page: 1, size: 500, type: 'AUTO_TRACTOR' })
+    const tractors: any[] = res?.items ?? []
+    const positions = new Map<string, [number, number]>()
+    await Promise.all(tractors.map(async (t) => {
+      try {
+        const [lngRow, latRow] = await Promise.all([
+          telemetryApi.getLatest({ deviceId: t.id, metric: 'rtkLongitude' }),
+          telemetryApi.getLatest({ deviceId: t.id, metric: 'rtkLatitude' }),
+        ])
+        const lng = Number(lngRow?.[0]?.value)
+        const lat = Number(latRow?.[0]?.value)
+        if (Number.isFinite(lng) && Number.isFinite(lat)) positions.set(t.id, [lat, lng])
+      } catch { /* RTK 未上报的拖拉机不打点 */ }
+    }))
+    // 碰撞检测：两两距离
+    const arr = [...positions.entries()]
+    let alertLevel: 'warning' | 'danger' | null = null
+    let alertPair: [string, string] | null = null
+    for (let i = 0; i < arr.length; i++) {
+      for (let j = i + 1; j < arr.length; j++) {
+        const dist = distanceMeters(arr[i]![1], arr[j]![1])
+        if (dist < 10) {
+          alertLevel = 'danger'
+          alertPair = [arr[i]![0], arr[j]![0]]
+          break
+        }
+        if (dist < 30 && alertLevel === null) {
+          alertLevel = 'warning'
+          alertPair = [arr[i]![0], arr[j]![0]]
+        }
+      }
+      if (alertLevel === 'danger') break
+    }
+    const tractorById = new Map(tractors.map((t) => [t.id, t]))
+    if (alertLevel && alertPair) {
+      const [aId, bId] = alertPair
+      const a = tractorById.get(aId)
+      collisionAlert.value = {
+        id: `${aId}|${bId}`,
+        name: `「${a?.name ?? aId}」与「${tractorById.get(bId)?.name ?? bId}」`,
+        deviceId: aId,
+        plotCode: a?.plotCode ?? '',
+        level: alertLevel,
+      }
+    } else if (alertLevel === null) {
+      collisionAlert.value = null
+    }
+    // 打点：危险红色、预警黄色、正常绿色
+    const markers = arr.map(([id, latlng]) => {
+      const t = tractorById.get(id)
+      const near = collisionAlert.value?.id.startsWith(id)
+      const color = near ? (collisionAlert.value?.level === 'danger' ? '#ff1744' : '#ffd600') : '#00e676'
+      const icon = L.divIcon({ className: 'dev-ico', html: `<span class="dev-pin" style="background:${color}">🚜</span>`, iconSize: [24, 24], iconAnchor: [12, 12] })
+      return L.marker(latlng, { icon })
+        .bindTooltip(`${t?.name ?? id}｜移动作业中`)
+        .bindPopup(deviceSinglePopup(t))
+    })
+    if (movingLayer.value) map.removeLayer(movingLayer.value)
+    movingLayer.value = L.layerGroup(markers)
+    if (visibleLayers.devices) movingLayer.value.addTo(map)
+  } catch {
+    // 移动层拉取失败不影响一张图主体
+  }
+}
+
+function startMovingRefresh() {
+  if (movingTimer) return
+  movingTimer = setInterval(() => void loadMovingDevices(), 10_000)
+}
+
+function stopMovingRefresh() {
+  if (movingTimer) clearInterval(movingTimer)
+  movingTimer = undefined
 }
 
 const cropPalette = ['#00d4ff', '#f3c969', '#00e676', '#ff8a65', '#b388ff', '#69f0ae']
@@ -1175,18 +1286,54 @@ onMounted(() => void loadZones())
 onMounted(() => void loadLines())
 onMounted(() => void loadWeather())
 onMounted(() => { refreshUnread(); unreadTimer = setInterval(refreshUnread, 30000) })
+onMounted(() => { void loadMovingDevices(); startMovingRefresh() })
 onUnmounted(() => {
   window.removeEventListener('keydown', onBigScreenKey)
   mapHandle.value = null
   map?.remove()
   map = null
   if (unreadTimer) clearInterval(unreadTimer)
+  stopMovingRefresh()
 })
 </script>
 
 <style scoped lang="scss">
 .cockpit { position: relative; width: 100%; height: 100%; overflow: hidden; background: #061026; color: #e8f5ff; font-family: "Microsoft YaHei", sans-serif; }
 #tianditu-map { position: absolute; inset: 0; width: 100%; height: 100%; z-index: 1; }
+
+/* 移动设备碰撞告警：底部条上方居中浮层；危险红色脉冲、预警黄色 */
+.collision-alert {
+  position: absolute;
+  left: 50%;
+  bottom: 120px;
+  transform: translateX(-50%);
+  z-index: 600;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 16px;
+  border-radius: 6px;
+  font-size: 13px;
+  white-space: nowrap;
+  backdrop-filter: blur(8px);
+}
+.collision-alert.warning { background: rgba(255, 214, 0, .18); border: 1px solid #ffd600; color: #ffd600; }
+.collision-alert.danger { background: rgba(255, 23, 68, .25); border: 1px solid #ff1744; color: #ff8a80; animation: collision-pulse 1s infinite; }
+.collision-ico { font-size: 16px; }
+.collision-estop {
+  padding: 4px 12px;
+  border: 1px solid #ff1744;
+  border-radius: 4px;
+  background: rgba(255, 23, 68, .35);
+  color: #fff;
+  font-size: 13px;
+  cursor: pointer;
+}
+.collision-estop:hover { background: rgba(255, 23, 68, .55); }
+@keyframes collision-pulse {
+  0%, 100% { box-shadow: 0 0 0 0 rgba(255, 23, 68, .5); }
+  50% { box-shadow: 0 0 0 8px rgba(255, 23, 68, 0); }
+}
 
 /* 左侧功能菜单 */
 .func-menu { position: absolute; top: 16px; left: 16px; bottom: 16px; z-index: 500; width: 216px; display: flex; flex-direction: column; background: rgba(6, 22, 42, .82); border: 1px solid rgba(0, 212, 255, .28); border-radius: 4px; backdrop-filter: blur(10px); transition: width .2s; }
