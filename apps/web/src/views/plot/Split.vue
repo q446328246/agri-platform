@@ -4,7 +4,7 @@
       <template v-if="source">
         <div class="split-header">
           <h3>拆分地块 · {{ source.name }}（{{ source.parcelCode }}）</h3>
-          <el-button @click="router.back()">返回</el-button>
+          <el-button @click="goBack">返回</el-button>
         </div>
         <el-alert type="warning" :closable="false" class="split-alert">
           拆分将按你逐块绘制的边界生成新地块，面积一律以各自边界现算；原地块默认整块归档（可勾选保留）。
@@ -51,12 +51,12 @@
           <el-checkbox v-model="keepSource">保留原地块（默认拆分后归档原边界）</el-checkbox>
           <div>
             <el-button type="primary" :loading="submitting" :disabled="overSourceArea" @click="handleSplit">确认拆分</el-button>
-            <el-button @click="router.back()">取消</el-button>
+            <el-button @click="goBack">取消</el-button>
           </div>
         </div>
       </template>
       <el-empty v-else-if="!loading" description="该地块暂无边界几何，请先在编辑页补画边界再拆分">
-        <el-button type="primary" @click="router.push(`/plot/edit/${route.params.id}`)">去编辑页补边界</el-button>
+        <el-button type="primary" @click="goEdit">去编辑页补边界</el-button>
       </el-empty>
     </div>
   </div>
@@ -77,8 +77,20 @@ interface SplitPiece {
   areaMu: number
 }
 
+const props = withDefaults(defineProps<{ plotId?: string; embedded?: boolean }>(), { plotId: '', embedded: false })
+const emit = defineEmits<{ close: []; edit: [id: string] }>()
 const route = useRoute()
 const router = useRouter()
+const currentPlotId = computed(() => props.plotId || String(route.params.id ?? ''))
+
+function goBack() {
+  if (props.embedded) emit('close')
+  else router.back()
+}
+function goEdit() {
+  if (props.embedded) emit('edit', currentPlotId.value)
+  else router.push(`/plot/edit/${currentPlotId.value}`)
+}
 const loading = ref(false)
 const submitting = ref(false)
 const source = ref<Plot | null>(null)
@@ -135,7 +147,7 @@ function validatePieces(): string | null {
 async function loadSource() {
   loading.value = true
   try {
-    const res = await plotApi.getById(route.params.id as string)
+    const res = await plotApi.getById(currentPlotId.value)
     source.value = res
     const boundary = parsePlotBoundary(res as unknown as PlotBoundarySource)
     const ring = boundary?.rings[0]
@@ -183,7 +195,7 @@ async function handleSplit() {
       keepSource: keepSource.value,
     })
     ElMessage.success(`拆分完成：${result.plots.map((plot) => `${plot.parcelCode}（${plot.areaMu.toFixed(2)} 亩）`).join('、')}`)
-    router.back()
+    goBack()
   } catch (error) {
     console.error('拆分失败', error)
   } finally {

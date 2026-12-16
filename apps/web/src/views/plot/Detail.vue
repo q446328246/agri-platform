@@ -124,7 +124,7 @@
 </template>
 
 <script setup lang="ts">
-import { reactive, ref, watch } from 'vue'
+import { computed, reactive, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import PlotBoundaryMap from '@/components/PlotBoundaryMap.vue'
 import { useRoute, useRouter } from 'vue-router'
@@ -149,8 +149,11 @@ const getTaskTypeText = (type: string) => {
   return map[type] || type
 }
 
+const props = withDefaults(defineProps<{ plotId?: string; embedded?: boolean }>(), { plotId: '', embedded: false })
+const emit = defineEmits<{ close: []; edit: [id: string]; split: [id: string] }>()
 const route = useRoute()
 const router = useRouter()
+const currentPlotId = computed(() => props.plotId || String(route.params.id ?? ''))
 const loading = ref(false)
 const loadError = ref('')
 const plotData = ref<Plot | null>(null)
@@ -171,7 +174,7 @@ async function loadDetail() {
   recentTasks.value = []
   changeLogs.value = []
   try {
-    plotData.value = await plotApi.getById(route.params.id as string)
+    plotData.value = await plotApi.getById(currentPlotId.value)
   } catch {
     loadError.value = '地块详情加载失败'
   } finally {
@@ -197,10 +200,12 @@ async function loadDetail() {
 }
 
 function goBack() {
+  if (props.embedded) { emit('close'); return }
   router.back()
 }
 
 function handleEdit() {
+  if (props.embedded) { emit('edit', currentPlotId.value); return }
   router.push(`/plot/edit/${route.params.id}`)
 }
 
@@ -211,6 +216,7 @@ function handleSplit() {
     ElMessage.warning('该地块暂无边界几何，请先在编辑页补画边界再拆分')
     return
   }
+  if (props.embedded) { emit('split', currentPlotId.value); return }
   router.push(`/plot/split/${plotData.value.parcelCode}`)
 }
 
@@ -250,7 +256,7 @@ async function submitTransfer() {
 }
 
 // 同一路由记录换 id 时组件会复用，只靠 onMounted 会留在上一条地块
-watch(() => route.params.id, () => void loadDetail(), { immediate: true })
+watch(currentPlotId, () => void loadDetail(), { immediate: true })
 </script>
 
 <style scoped>

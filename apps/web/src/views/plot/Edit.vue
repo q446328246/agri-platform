@@ -139,11 +139,14 @@ import { parsePlotBoundary, polygonAreaMu, type PlotBoundarySource } from '@/uti
 import type { Plot, PlotForm } from '@/types'
 import { PlotStatus as PS, PlotType as PT, SoilType as ST } from '@/types'
 
+const props = withDefaults(defineProps<{ plotId?: string; embedded?: boolean }>(), { plotId: '', embedded: false })
+const emit = defineEmits<{ close: [] }>()
 const route = useRoute()
 const router = useRouter()
+const currentPlotId = computed(() => props.plotId || String(route.params.id ?? ''))
 const formRef = ref<FormInstance>()
 const submitting = ref(false)
-const isEdit = computed(() => !!route.params.id)
+const isEdit = computed(() => !!currentPlotId.value)
 
 const form = reactive<PlotForm & { id?: string }>({
   name: '',
@@ -249,13 +252,14 @@ async function handleSubmit() {
       submitting.value = true
       try {
         if (isEdit.value) {
-          await plotApi.update(route.params.id as string, form as PlotForm)
+          await plotApi.update(currentPlotId.value, form as PlotForm)
           ElMessage.success('更新成功')
         } else {
           await plotApi.create(form as PlotForm)
           ElMessage.success('创建成功')
         }
-        router.back()
+        if (props.embedded) emit('close')
+        else router.back()
       } catch (error) {
         console.error('保存失败', error)
       } finally {
@@ -266,13 +270,14 @@ async function handleSubmit() {
 }
 
 function handleCancel() {
-  router.back()
+  if (props.embedded) emit('close')
+  else router.back()
 }
 
 async function loadDetail() {
   if (!isEdit.value) return
   try {
-    const res: Plot = await plotApi.getById(route.params.id as string)
+    const res: Plot = await plotApi.getById(currentPlotId.value)
     Object.assign(form, res)
     const boundary = parsePlotBoundary(res as unknown as PlotBoundarySource)
     if (boundary?.rings[0]?.length) {

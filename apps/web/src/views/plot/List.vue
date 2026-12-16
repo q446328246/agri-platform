@@ -202,13 +202,41 @@
         </el-button>
       </template>
     </el-dialog>
+
+    <!-- 地块详情/编辑/拆分：列表页内弹窗打开，退出仅关弹窗；直达链接仍走 /plot/detail|edit|split 路由页 -->
+    <el-dialog v-model="detailVisible" title="地块详情" width="1000px" top="3vh" destroy-on-close>
+      <PlotDetail
+        v-if="detailVisible"
+        :plot-id="detailPlotId"
+        embedded
+        @close="detailVisible = false"
+        @edit="(id: string) => { detailVisible = false; handleEdit(id) }"
+        @split="(id: string) => { detailVisible = false; handleSplit(id) }"
+      />
+    </el-dialog>
+
+    <el-dialog v-model="editVisible" :title="editPlotId ? '编辑地块' : '新增地块'" width="960px" top="3vh" destroy-on-close>
+      <PlotEdit v-if="editVisible" :plot-id="editPlotId" embedded @close="editVisible = false; fetchList()" />
+    </el-dialog>
+
+    <el-dialog v-model="splitVisible" title="拆分地块" width="1000px" top="3vh" destroy-on-close>
+      <PlotSplit
+        v-if="splitVisible"
+        :plot-id="splitPlotId"
+        embedded
+        @close="splitVisible = false; fetchList()"
+        @edit="(id: string) => { splitVisible = false; handleEdit(id) }"
+      />
+    </el-dialog>
   </div>
 </template>
 
 <script setup lang="ts">
 import { ref, reactive, computed, onMounted } from 'vue'
-import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
+import PlotDetail from './Detail.vue'
+import PlotEdit from './Edit.vue'
+import PlotSplit from './Split.vue'
 import { plotApi } from '@/api'
 import type { PlotQuery, PlotStatus, PlotType } from '@/types'
 import { PlotStatus as PS, PlotType as PT, SoilType as ST } from '@/types'
@@ -246,8 +274,13 @@ const getPlotStatusType = (status: PlotStatus) => {
   return map[status] || 'info'
 }
 
-const router = useRouter()
 const loading = ref(false)
+const detailVisible = ref(false)
+const detailPlotId = ref('')
+const editVisible = ref(false)
+const editPlotId = ref('')
+const splitVisible = ref(false)
+const splitPlotId = ref('')
 const tableData = ref<any[]>([])
 const total = ref(0)
 const selectedCodes = ref<string[]>([])
@@ -316,15 +349,23 @@ function handleReset() {
 }
 
 function handleCreate() {
-  router.push('/plot/create')
+  editPlotId.value = ''
+  editVisible.value = true
 }
 
 function handleEdit(id: string) {
-  router.push(`/plot/edit/${id}`)
+  editPlotId.value = id
+  editVisible.value = true
 }
 
 function handleDetail(id: string) {
-  router.push(`/plot/detail/${id}`)
+  detailPlotId.value = id
+  detailVisible.value = true
+}
+
+function handleSplit(id: string) {
+  splitPlotId.value = id
+  splitVisible.value = true
 }
 
 async function handleDelete(id: string) {
@@ -437,7 +478,7 @@ async function submitMerge() {
           cancelButtonText: '留在列表',
           type: 'warning'
         }
-      ).then(() => router.push(`/plot/edit/${merged.parcelCode}`)).catch(() => fetchList())
+      ).then(() => handleEdit(merged.parcelCode)).catch(() => fetchList())
     } else {
       ElMessage.success(`已合并为「${merged.name}」· ${Number(merged.areaMu).toFixed(2)} 亩，源地块已归档`)
       await fetchList()

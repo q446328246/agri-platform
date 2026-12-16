@@ -208,6 +208,11 @@
 
     <!-- 左下状态条 -->
     <div class="map-status"><span class="status-dot"></span><span>{{ baseMapLabel }}</span><i></i><span>{{ mapMessage }}</span></div>
+
+    <!-- 地块详情：地图弹窗就地打开，退出仅关弹窗不离开驾驶舱 -->
+    <el-dialog v-model="plotDetailVisible" title="地块详情" width="1000px" top="3vh" destroy-on-close append-to-body>
+      <PlotDetail v-if="plotDetailVisible" :plot-id="plotDetailId" embedded @close="plotDetailVisible = false" />
+    </el-dialog>
   </div>
 </template>
 
@@ -230,6 +235,7 @@ import type { LineCat, LinePanelBridge } from '@/utils/infraLine'
 import MapShapeEditor from '@/components/MapShapeEditor.vue'
 import BaseMapSwitch from '@/components/BaseMapSwitch.vue'
 import MapMeasure from '@/components/MapMeasure.vue'
+import PlotDetail from '@/views/plot/Detail.vue'
 import type { MeasureMode } from '@/utils/measure'
 import { useUserStore } from '@/stores'
 import { checkPermission } from '@/utils/permission'
@@ -243,6 +249,12 @@ const visibleLayers = reactive<Record<LayerKey, boolean>>({ devices: true, field
 // 机耕道与水/电/网线同口径可开关；绘制入口常驻，默认显示
 const lineState = reactive<Record<LineCat | 'ROAD', boolean>>({ WATER: true, ELECTRIC: true, NET: true, ROAD: true })
 const layerOpen = ref(false)
+const plotDetailId = ref('')
+const plotDetailVisible = ref(false)
+function openPlotDetail(id: string) {
+  plotDetailId.value = id
+  plotDetailVisible.value = true
+}
 const menuCollapsed = ref(false)
 
 const baseLayerOptions: Array<{ key: LayerKey; label: string }> = [
@@ -826,7 +838,7 @@ function linePopup(line: InfraLine): HTMLElement {
   rows.push(`状态：${(line.enabled ?? true) ? '启用' : '停用'}${line.isTemplate ? ' · 模板线' : ''}`)
   const actions: PopupAction[] = []
   if (line.plotCode && allowed('plot:read')) {
-    actions.push({ label: '地块详情', onClick: () => { map?.closePopup(); void router.push(`/plot/detail/${encodeURIComponent(line.plotCode)}`) } })
+    actions.push({ label: '地块详情', onClick: () => { map?.closePopup(); openPlotDetail(line.plotCode!) } })
   }
   if (allowed('plot:write')) {
     actions.push({ label: '编辑线路', onClick: () => editLineOnMap(line) })
@@ -938,7 +950,7 @@ function plotPopup(boundary: PlotBoundary, record: Plot, ring: [number, number][
   ]
   const actions: PopupAction[] = []
   if (allowed('plot:read')) {
-    actions.push({ label: '查看详情', onClick: () => { map?.closePopup(); void router.push(`/plot/detail/${record.parcelCode}`) } })
+    actions.push({ label: '查看详情', onClick: () => { map?.closePopup(); openPlotDetail(record.parcelCode) } })
   }
   if (allowed('plot:write')) {
     actions.push({
@@ -1048,7 +1060,14 @@ function devicePopup(code: string, g: { name: string; total: number; online: num
     bar.appendChild(button)
   }
   jump('设备台账', `/device/list?plotCode=${encodeURIComponent(code)}`)
-  if (allowed('plot:read')) jump('地块详情', `/plot/detail/${encodeURIComponent(code)}`)
+  if (allowed('plot:read')) {
+    const button = document.createElement('button')
+    button.type = 'button'
+    button.className = 'shape-pop-btn'
+    button.textContent = '地块详情'
+    button.addEventListener('click', () => { map?.closePopup(); openPlotDetail(code) })
+    bar.appendChild(button)
+  }
   box.appendChild(bar)
   return box
 }
