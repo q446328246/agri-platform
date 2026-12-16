@@ -295,6 +295,11 @@
       </template>
     </el-dialog>
 
+    <!-- 设备详情：面板内弹窗打开，退出仅关闭弹窗不离开当前页；直达链接仍走 /device/detail/:id 路由页 -->
+    <el-dialog v-model="detailVisible" title="设备详情" width="1100px" top="3vh" destroy-on-close>
+      <DeviceDetail v-if="detailVisible" :device-id="detailDeviceId" embedded @close="detailVisible = false" />
+    </el-dialog>
+
     <el-dialog v-model="commandVisible" title="下发控制指令" width="640px">
       <el-form ref="commandFormRef" :model="commandForm" :rules="commandRules" label-width="90px">
         <el-form-item label="执行设备">
@@ -420,7 +425,8 @@
 
 <script setup lang="ts">
 import { ref, reactive, computed, watch, onMounted } from 'vue'
-import { useRoute, useRouter } from 'vue-router'
+import { useRoute } from 'vue-router'
+import DeviceDetail from './Detail.vue'
 import { ElMessage, ElMessageBox, type FormInstance, type FormRules, type UploadFile } from 'element-plus'
 import type { DeviceConnectionParameter, DeviceFieldAccess, DeviceProtocolOption, DeviceQuery } from '@/types'
 import { formatDateTime, getControlStatusText, getControlTypeText, getDeviceStatusText, getDeviceStatusType } from '@/utils'
@@ -430,7 +436,6 @@ import { useUserStore } from '@/stores'
 
 const loading = ref(false)
 const route = useRoute()
-const router = useRouter()
 const tableData = ref<any[]>([])
 const total = ref(0)
 
@@ -521,8 +526,11 @@ function handleReset() {
   fetchList()
 }
 
+const detailVisible = ref(false)
+const detailDeviceId = ref('')
 function showDetail(row: any) {
-  void router.push({ name: 'DeviceDetail', params: { id: row.id } })
+  detailDeviceId.value = row.id
+  detailVisible.value = true
 }
 
 async function refreshDevice(row: any) {

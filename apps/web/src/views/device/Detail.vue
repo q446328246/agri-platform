@@ -182,9 +182,11 @@ interface CommandRecord {
   finishedAt?: string | null
 }
 
+const props = withDefaults(defineProps<{ deviceId?: string; embedded?: boolean }>(), { deviceId: '', embedded: false })
+const emit = defineEmits<{ close: [] }>()
 const route = useRoute()
 const router = useRouter()
-const deviceId = computed(() => String(route.params.id ?? '').trim())
+const deviceId = computed(() => props.deviceId || String(route.params.id ?? '').trim())
 const loading = ref(false)
 const loadError = ref('')
 const device = ref<DeviceRecord | null>(null)
@@ -317,6 +319,7 @@ async function loadAll() {
 }
 
 function goBack() {
+  if (props.embedded) { emit('close'); return }
   if (window.history.length > 1) router.back()
   else void router.push({ name: 'DeviceList' })
 }
