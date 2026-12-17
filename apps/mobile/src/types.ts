@@ -26,6 +26,10 @@ export interface PlotItem {
   parcelCode: string
   parcelName: string
   areaMu: number
+  currentCrop?: string
+  geom?: unknown
+  boundary?: unknown
+  coordinates?: unknown
 }
 
 export interface PlotStats {
@@ -38,6 +42,10 @@ export interface DeviceItem {
   id: string
   name: string
   status: string
+  deviceNo?: string
+  type?: string
+  plotCode?: string
+  installCoords?: { lng: number; lat: number }
 }
 
 export interface TelemetryAlert {

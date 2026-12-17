@@ -68,6 +68,7 @@ export const api = {
   plots: (): Promise<PageResult<PlotItem>> => get<PageResult<PlotItem>>('/plots', { page: 1, size: 100 }),
   devices: (): Promise<PageResult<DeviceItem>> => get<PageResult<DeviceItem>>('/devices', { page: 1, size: 200 }),
   overview: (): Promise<OverviewResult> => get<OverviewResult>('/telemetry/overview'),
+  latestTelemetry: (deviceId: string, metric: string): Promise<Array<{ value: number }>> => get<Array<{ value: number }>>('/telemetry/latest', { deviceId, metric }),
   tasks: (params?: { status?: TaskStatus; page?: number; size?: number }): Promise<PageResult<FarmTask>> => get<PageResult<FarmTask>>('/farm-tasks', { page: 1, size: 50, ...params }),
   taskStatus: (id: string, status: TaskStatus, version: number, result?: TaskResult): Promise<FarmTask> =>
     post<FarmTask>(`/farm-tasks/${encodeURIComponent(id)}/status`, { status, version, ...(result ? { result } : {}) }),
