@@ -1,0 +1,25 @@
+schema_version: 1
+module_path: 无人农场-ai-平台-monorepo-根工程/agri-共享-typescript-包集合
+title: "@agri/* 共享 TypeScript 包集合"
+scope: []
+source_files: []
+depends_on: []
+related_to: []
+kk_module_id: fa8c14aa712a6c7fd60b6c5fa2789fa1
+kk_ordinal: 2
+kk_cards:
+    architecture_design:
+        id: 84d39c969a57ecb6383ee2c6899a7033
+        title: "@agri/* 共享 TypeScript 包集合"
+    coding_conventions:
+        id: fb909eee09191123f83e91abb86da67a
+        title: "@agri/* 共享 TypeScript 包集合"
+    overview:
+        id: fa8c14aa712a6c7fd60b6c5fa2789fa1
+        title: "@agri/* 共享 TypeScript 包集合"
+    tech_stack:
+        id: 3247622cd7f06b37aae1037bcb0b47a7
+        title: "@agri/* 共享 TypeScript 包集合"
+    unique_setup_and_commands:
+        id: d05ba2e2a3602a7a03b54b07d356818d
+        title: "@agri/* 共享 TypeScript 包集合"

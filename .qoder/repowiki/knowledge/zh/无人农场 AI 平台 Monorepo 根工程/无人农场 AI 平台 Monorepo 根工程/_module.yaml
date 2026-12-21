@@ -1,0 +1,15 @@
+schema_version: 1
+module_path: 无人农场-ai-平台-monorepo-根工程
+title: 无人农场 AI 平台 Monorepo 根工程
+scope: []
+source_files: []
+depends_on: []
+related_to: []
+kk_module_id: a62dc72df12814b6137946cb4d9e6d84
+kk_cards:
+    architecture_design:
+        id: 434cdc337433516dddff6c08e2bd010e
+        title: 无人农场 AI 平台 Monorepo 根工程
+    overview:
+        id: a62dc72df12814b6137946cb4d9e6d84
+        title: 无人农场 AI 平台 Monorepo 根工程

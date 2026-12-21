@@ -1,0 +1,25 @@
+schema_version: 1
+module_path: 无人农场-ai-平台-monorepo-根工程/微服务生命周期与冒烟测试脚本集
+title: 微服务生命周期与冒烟测试脚本集
+scope: []
+source_files: []
+depends_on: []
+related_to: []
+kk_module_id: ffa3363d901f4e5fbfbaa28204955e3b
+kk_ordinal: 3
+kk_cards:
+    architecture_design:
+        id: 670a9b8849a674f77ab55d58da6334fd
+        title: 微服务生命周期与冒烟测试脚本集
+    coding_conventions:
+        id: 295b6cd97f01455fbb8a20aff098a964
+        title: 微服务生命周期与冒烟测试脚本集
+    overview:
+        id: ffa3363d901f4e5fbfbaa28204955e3b
+        title: 微服务生命周期与冒烟测试脚本集
+    tech_stack:
+        id: f6b6159217cb57689ba7dcb0845c88ce
+        title: 微服务生命周期与冒烟测试脚本集
+    unique_setup_and_commands:
+        id: b3c90a10cf755a4e00e34865a0b04ba1
+        title: 微服务生命周期与冒烟测试脚本集

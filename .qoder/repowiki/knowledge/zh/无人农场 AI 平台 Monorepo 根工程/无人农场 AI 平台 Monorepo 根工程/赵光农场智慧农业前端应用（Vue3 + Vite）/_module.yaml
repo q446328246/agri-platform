@@ -1,0 +1,24 @@
+schema_version: 1
+module_path: 无人农场-ai-平台-monorepo-根工程/赵光农场智慧农业前端应用vue3-vite
+title: 赵光农场智慧农业前端应用（Vue3 + Vite）
+scope: []
+source_files: []
+depends_on: []
+related_to: []
+kk_module_id: 032b3cdbefe2c1d124a0b9d3f2727acc
+kk_cards:
+    architecture_design:
+        id: 8575bfd7059f26ef1860d75b895a5fc9
+        title: 赵光农场智慧农业前端应用（Vue3 + Vite）
+    coding_conventions:
+        id: e5125089ce166ea1db7e37bec43ee921
+        title: 赵光农场智慧农业前端应用（Vue3 + Vite）
+    overview:
+        id: 032b3cdbefe2c1d124a0b9d3f2727acc
+        title: 赵光农场智慧农业前端应用（Vue3 + Vite）
+    tech_stack:
+        id: 6e9f7a522ac91520ba7e58bfae46ea53
+        title: 赵光农场智慧农业前端应用（Vue3 + Vite）
+    unique_setup_and_commands:
+        id: 3ecd1b24cd080d259d9e1732e0f4f43d
+        title: 赵光农场智慧农业前端应用（Vue3 + Vite）

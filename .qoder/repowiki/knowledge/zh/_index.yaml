@@ -1,97 +1,63 @@
 # 知识卡导出索引文件
 schema_version: 1
 locale: zh-CN
+commit: b610003b340a572fc39edc0dd51b1025b22dd9c7
 branch: main
-nodes_managed: true
-exported_at: "2026-11-18T08:40:33Z"
+exported_at: "2026-12-03T06:58:29Z"
 modules:
-    "":
-        dir_name: 无人农场 AI 平台 Monorepo 根
-        title: 无人农场 AI 平台 Monorepo 根
-        scope:
-            - README.md
-            - IMPLEMENTATION_PROGRESS.md
-            - .gitignore
-            - .npmrc
-            - package.json
-            - pnpm-workspace.yaml
-            - pnpm-lock.yaml
-            - turbo.json
-            - vitest.config.ts
-            - tsconfig.json
-            - Node.js公共包接口定义与导出清单_提取.txt
-            - Node.js微服务工程脚手架说明_提取.txt
-            - 无人农场AI平台开发方案_提取.txt
-            - .env.example
-            - Node.js公共包接口定义与导出清单.docx
-            - Node.js微服务工程脚手架说明.docx
-            - 无人农场AI平台开发方案 (1).docx
+    无人农场-ai-平台-monorepo-根工程:
+        dir_name: 无人农场 AI 平台 Monorepo 根工程
+        title: 无人农场 AI 平台 Monorepo 根工程
+        scope: []
         source_files: []
         children:
-            - infrastructure
-            - legacy_webapp
-            - scripts
-            - shared_packages
+            - 无人农场-ai-平台-monorepo-根工程/基础设施编排与数据库迁移
+            - 无人农场-ai-平台-monorepo-根工程/微服务生命周期与冒烟测试脚本集
+            - 无人农场-ai-平台-monorepo-根工程/赵光农场智慧农业前端应用vue3-vite
+            - 无人农场-ai-平台-monorepo-根工程/agri-共享-typescript-包集合
         depends_on: []
         related_to: []
-    infrastructure:
+    无人农场-ai-平台-monorepo-根工程/基础设施编排与数据库迁移:
         dir_name: 基础设施编排与数据库迁移
         title: 基础设施编排与数据库迁移
-        scope:
-            - infra/
+        scope: []
         source_files: []
         children: []
         depends_on: []
-        related_to:
-            - path: scripts/backup_system
-            - path: scripts/smoke_device_protocol
-    legacy_webapp:
+        related_to: []
+        version_of:
+            - path: 无人农场-ai-平台-monorepo-根工程/agri-共享-typescript-包集合
+              reason: 基础设施编排(Docker Compose + 编号 SQL 迁移)与 agri-共享-typescript 包中的数据库契约共同维护 PostGIS schema 的版本；二者为同一数据库版本演进的两个面向。
+    无人农场-ai-平台-monorepo-根工程/微服务生命周期与冒烟测试脚本集:
+        dir_name: 微服务生命周期与冒烟测试脚本集
+        title: 微服务生命周期与冒烟测试脚本集
+        scope: []
+        source_files: []
+        children: []
+        depends_on: []
+        related_to: []
+    无人农场-ai-平台-monorepo-根工程/赵光农场智慧农业前端应用vue3-vite:
         dir_name: 赵光农场智慧农业前端应用（Vue3 + Vite）
         title: 赵光农场智慧农业前端应用（Vue3 + Vite）
-        scope:
-            - zhao-guang-farm-master/
+        scope: []
         source_files: []
         children: []
         depends_on: []
         related_to: []
-    scripts:
-        dir_name: 运维与冒烟测试脚本集
-        title: 运维与冒烟测试脚本集
-        scope:
-            - scripts/
+    无人农场-ai-平台-monorepo-根工程/agri-共享-typescript-包集合:
+        dir_name: "@agri_ 共享 TypeScript 包集合"
+        title: "@agri/* 共享 TypeScript 包集合"
+        scope: []
+        source_files: []
+        children: []
+        depends_on: []
+        related_to: []
+    root:
+        dir_name: 无人农场 AI 平台 Monorepo 根工程
+        title: 无人农场 AI 平台 Monorepo 根工程
+        scope: []
         source_files: []
         children:
-            - scripts/backup_system
-            - scripts/smoke_device_protocol
-        depends_on: []
-        related_to: []
-    scripts/backup_system:
-        dir_name: 系统备份与恢复脚本
-        title: 系统备份与恢复脚本
-        scope:
-            - scripts/backup-system.mjs
-            - scripts/restore-system.mjs
-        source_files: []
-        children: []
-        depends_on: []
-        related_to:
-            - path: infrastructure
-    scripts/smoke_device_protocol:
-        dir_name: 设备协议端到端冒烟测试
-        title: 设备协议端到端冒烟测试
-        scope:
-            - scripts/smoke-device-protocol.mjs
-        source_files: []
-        children: []
-        depends_on: []
-        related_to:
-            - path: infrastructure
-    shared_packages:
-        dir_name: '@agri 共享私有包集合（Shared Packages Monorepo）'
-        title: '@agri 共享私有包集合（Shared Packages Monorepo）'
-        scope:
-            - packages/
-        source_files: []
-        children: []
+            - 无人农场-ai-平台-monorepo-根工程
         depends_on: []
         related_to: []

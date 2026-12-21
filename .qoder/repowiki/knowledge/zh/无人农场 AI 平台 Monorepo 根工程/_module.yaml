@@ -1,0 +1,49 @@
+schema_version: 1
+module_path: root
+title: 无人农场 AI 平台 Monorepo 根工程
+scope: []
+source_files: []
+depends_on: []
+related_to: []
+kk_module_id: 4264bb5596c7a621d7da7bc463b34d22
+kk_cards:
+    architecture_design:
+        id: 7c39a164-a533-40d6-8382-b84c60e95dbb
+        title: 无人农场 AI 平台 Monorepo 根工程
+    coding_conventions:
+        id: 4cfb7eed-cd8f-4ed5-9d44-5624abe0111f
+        title: 无人农场 AI 平台 Monorepo 根工程
+    overview:
+        id: 71ff0744-2534-4d3d-9064-32badb8846a1
+        title: 无人农场 AI 平台 Monorepo 根工程
+    tech_stack:
+        id: fbadd002-978f-4d7f-8c39-eb0a4440cd15
+        title: 无人农场 AI 平台 Monorepo 根工程
+    unique_setup_and_commands:
+        id: 53c2379a-3fff-44de-ba8f-4d6a71fa6334
+        title: 无人农场 AI 平台 Monorepo 根工程
+    build_system:
+        id: 6a2d3f9310c75d84ebb7c6f41e5e9d9c
+        title: pnpm workspace + Turbo 多包编排、Dockerfile 三阶段构建与自拉起性能压测
+    configuration_system:
+        id: 50ec9bffb73be1dc657f7345be94e5ba
+        title: 基于 Zod + NestJS ConfigModule 的进程级配置与密钥访问
+    dependency_management:
+        id: d241e8708ef4052a1d023a1410ec1b8d
+        title: pnpm workspace + Turbo 多包依赖管理（含 serialport 原生模块白名单）
+    error_handling:
+        id: 9e9391ce3bebb1267c2a687b3405fa5b
+        title: 结构化业务异常、HTTP 状态收敛、内部令牌鉴权与设备活动点亮错误的统一处理体系
+    frontend_style:
+        id: a019a3be8cc4979de41f216efe0aee2d
+        title: 双前端风格体系：apps/web SCSS + Element Plus，apps/mobile 独立纯 CSS BEM（新增「机耕道」ROAD 线型）
+    logging_system:
+        id: 57ee238856584c048193be384e2d83a9
+        title: 基于 @agri/observability 的结构化 JSON 日志系统
+kk_repo_cards:
+    - build_system
+    - configuration_system
+    - dependency_management
+    - error_handling
+    - frontend_style
+    - logging_system

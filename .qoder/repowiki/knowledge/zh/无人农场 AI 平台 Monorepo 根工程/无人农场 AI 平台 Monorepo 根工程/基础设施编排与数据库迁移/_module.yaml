@@ -1,0 +1,28 @@
+schema_version: 1
+module_path: 无人农场-ai-平台-monorepo-根工程/基础设施编排与数据库迁移
+title: 基础设施编排与数据库迁移
+scope: []
+source_files: []
+depends_on: []
+related_to: []
+version_of:
+    - path: 无人农场-ai-平台-monorepo-根工程/agri-共享-typescript-包集合
+      reason: 基础设施编排(Docker Compose + 编号 SQL 迁移)与 agri-共享-typescript 包中的数据库契约共同维护 PostGIS schema 的版本；二者为同一数据库版本演进的两个面向。
+kk_module_id: d3813f6c48658a95c03e9509fd009c04
+kk_ordinal: 1
+kk_cards:
+    architecture_design:
+        id: e03225f73a2d98bf5a98a9c1227cc0fb
+        title: 基础设施编排与数据库迁移
+    coding_conventions:
+        id: baeac0dc499ba765fb77e651f7679a83
+        title: 基础设施编排与数据库迁移
+    overview:
+        id: d3813f6c48658a95c03e9509fd009c04
+        title: 基础设施编排与数据库迁移
+    tech_stack:
+        id: 1c36af038ec249bea8fa5734c62c4a31
+        title: 基础设施编排与数据库迁移
+    unique_setup_and_commands:
+        id: eea304839d7811d9e7a08ad981a46460
+        title: 基础设施编排与数据库迁移

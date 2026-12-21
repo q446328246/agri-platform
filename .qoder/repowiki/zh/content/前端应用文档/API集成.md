@@ -1,37 +1,22 @@
 # API集成
 
 <cite>
-**本文引用的文件**   
+**本文引用的文件**
 - [apps/web/src/api/index.ts](file://apps/web/src/api/index.ts)
 - [apps/web/src/utils/request.ts](file://apps/web/src/utils/request.ts)
 - [apps/web/src/types/index.ts](file://apps/web/src/types/index.ts)
-- [apps/web/src/views/plot/List.vue](file://apps/web/src/views/plot/List.vue)
+- [apps/web/src/stores/index.ts](file://apps/web/src/stores/index.ts)
+- [apps/web/src/utils/permission.ts](file://apps/web/src/utils/permission.ts)
+- [apps/web/src/router/index.ts](file://apps/web/src/router/index.ts)
+- [apps/web/src/views/system/Login.vue](file://apps/web/src/views/system/Login.vue)
+- [apps/web/src/views/system/Backup.vue](file://apps/web/src/views/system/Backup.vue)
+- [apps/web/vite.config.ts](file://apps/web/vite.config.ts)
+- [apps/web/test/view-harness.ts](file://apps/web/test/view-harness.ts)
 - [apps/gateway-service/src/http.ts](file://apps/gateway-service/src/http.ts)
+- [apps/gateway-service/src/authz.ts](file://apps/gateway-service/src/authz.ts)
 - [apps/auth-service/src/http.ts](file://apps/auth-service/src/http.ts)
-- [apps/plot-service/src/http.ts](file://apps/plot-service/src/http.ts)
-- [apps/plot-service/src/plot.service.ts](file://apps/plot-service/src/plot.service.ts)
-- [apps/operation-service/src/http.ts](file://apps/operation-service/src/http.ts)
-- [apps/operation-service/src/task.repository.ts](file://apps/operation-service/src/task.repository.ts)
-- [apps/iot-service/src/http.ts](file://apps/iot-service/src/http.ts)
-- [apps/iot-service/src/device-binding.ts](file://apps/iot-service/src/device-binding.ts)
-- [packages/shared/src/authz.ts](file://packages/shared/src/authz.ts)
-- [packages/shared/src/utils.ts](file://packages/shared/src/utils.ts)
-- [packages/contracts/src/dto/geo.dto.ts](file://packages/contracts/src/dto/geo.dto.ts)
-- [packages/contracts/src/messages/message-template.ts](file://packages/contracts/src/messages/message-template.ts)
 - [packages/contracts/src/index.ts](file://packages/contracts/src/index.ts)
-- [packages/tsconfig/base.json](file://packages/tsconfig/base.json)
-- [scripts/smoke-command-receipt.mjs](file://scripts/smoke-command-receipt.mjs)
-- [scripts/smoke-consumers.mjs](file://scripts/smoke-consumers.mjs)
-- [README.md](file://README.md)
-- [infra/postgres/migrations/014_iot_devices.sql](file://infra/postgres/migrations/014_iot_devices.sql)
 </cite>
-
-## 更新摘要
-**变更内容**   
-- 新增了合并预览API方法，支持在提交前预演地块合并的相邻判定、凸包面积计算和连通分组
-- 完善了归档过滤功能，支持农事任务的NONE/ONLY/ALL三种归档状态筛选
-- 更新了TypeScript类型定义以支持新的归档过滤类型和合并预览数据结构
-- 增强了前端合并预览界面，提供源面积合计、凸包面积、差额显示和相邻性提示
 
 ## 目录
 1. [简介](#简介)
@@ -39,731 +24,466 @@
 3. [核心组件](#核心组件)
 4. [架构总览](#架构总览)
 5. [详细组件分析](#详细组件分析)
+   - [前端请求封装与拦截器](#前端请求封装与拦截器)
+   - [API 层分组与字段映射](#api-层分组与字段映射)
+   - [地块写操作的调用口径](#地块写操作的调用口径)
+   - [片区与空间台账接口](#片区与空间台账接口)
+   - [新增端点的分组封装](#新增端点的分组封装)
+   - [长耗时调用与文件下载](#长耗时调用与文件下载)
+   - [网关路由、鉴权与转发](#网关路由鉴权与转发)
+   - [认证授权流程、Token 管理与会话维护](#认证授权流程token-管理与会话维护)
+   - [响应信封、参数校验与数据格式化](#响应信封参数校验与数据格式化)
+   - [类型安全与测试替身](#类型安全与测试替身)
 6. [依赖关系分析](#依赖关系分析)
 7. [性能与优化](#性能与优化)
 8. [故障排查指南](#故障排查指南)
 9. [结论](#结论)
-10. [附录：API接口定义与类型契约](#附录api接口定义与类型契约)
+10. [附录：API 接口定义与类型契约](#附录api-接口定义与类型契约)
 
 ## 简介
-本文件面向智慧农业平台的前后端集成，聚焦以下目标：
-- HTTP请求封装、拦截器配置与错误处理机制
-- RESTful API调用规范、参数校验与响应数据格式化
-- 认证授权流程、Token管理与会话维护
-- 请求重试、超时处理与网络异常恢复策略
-- API接口定义、类型安全与Mock数据支持
-- 性能优化：请求合并、缓存机制与懒加载
+本文件面向智慧农业平台的前后端 API 集成，覆盖以下内容：
+- HTTP 请求封装、请求/响应拦截器与错误处理机制
+- RESTful 调用规范、参数清洗与响应数据格式化
+- 认证授权流程、Token 管理与会话维护（含滑动续期与会话回收）
+- 超时处理、长耗时调用放宽、网络异常恢复
+- API 接口定义、类型安全与测试替身（Mock）
+- 性能优化：批量端点、并行调用、网关缓存与流式转发、路由懒加载
 
-本项目采用前后端分离架构：前端基于Vue3 + Element Plus，通过Axios统一发起HTTP请求；网关服务负责路由转发；认证服务提供登录、鉴权与会话管理；业务服务（如地块服务、IoT设备服务、操作服务）实现领域接口。公共契约包集中定义跨端共享的类型与响应信封。
-
-**更新** 新增了合并预览API和增强的归档过滤功能，支持更精确的地块合并预演和任务归档状态筛选。
+集成链路分三层：前端页面只调用 `apps/web/src/api/index.ts` 中按服务分组的 API 模块；该层完成一次"服务端字段 → 页面字段"的映射与清洗；`apps/web/src/utils/request.ts` 负责 Axios 实例、拦截器与统一信封解析；请求经 `apps/gateway-service` 按最长前缀路由到各业务服务，身份与权限由网关解析后注入下游。前端类型定义集中在 `apps/web/src/types/index.ts`，与后端返回字段对齐。
 
 ## 项目结构
-从API集成视角，关键目录与职责如下：
-- apps/web：前端应用，包含请求封装、类型定义与页面逻辑
-- apps/gateway-service：网关服务，统一入口、路由转发与透传上下文
-- apps/auth-service：认证服务，提供登录、用户信息与登出
-- apps/plot-service：地块服务，演示REST接口、分页、错误码、片区管理和基础设施管线
-- apps/iot-service：IoT设备服务，提供设备台账管理、控制指令、状态监控和现场协议接入
-- apps/operation-service：操作服务，提供导航规划和农事任务管理，新增覆盖规划功能
-- packages/contracts：公共契约包，定义跨端共享的响应信封、枚举、Geo DTOs和消息模板
-- packages/shared：共享工具包，提供权限验证、身份透传等通用功能
-- scripts：冒烟测试脚本，用于端到端功能验证
-- packages/tsconfig：TypeScript编译配置基座
+从 API 集成视角，关键目录与职责如下：
+- `apps/web/src/api/index.ts`：按服务分组的接口封装层（authApi/plotApi/zoneApi/deviceApi/farmTaskApi/dashboardApi/iotApi/platformApi/telemetryApi/weatherApi/operationApi/controlApi/decisionApi/financeApi/traceApi/videoApi/messageApi），并集中定义接口级返回结构（如 `InfraLine`、`PlotZone`、`ZoneSummary`、`GrowthGrid`、`CoveragePlan`、`VariableRatePlan`、`IrrigationPlan`、`ControlAuthorization`、`AskResult`、`KnowledgeEntry`、`TraceRecord`、`MessageQuery`）
+- `apps/web/src/utils/request.ts`：Axios 实例、请求/响应拦截器、`request/get/post/put/del` 泛型方法
+- `apps/web/src/types/index.ts`：前端与后端 DTO 对齐的共享类型（响应信封、分页、地块/片区/种植季/设备接入/视频/AI 事件/数据资产/备份/监控/预测等）
+- `apps/gateway-service`：唯一公网入口，路由转发 + 鉴权 + 可信身份头注入
+- `apps/auth-service`：登录、会话解析与续期、账号管理
+- `apps/web/vite.config.ts`：开发期把 `/api/v1` 代理到网关 `http://localhost:8080`
 
 ```mermaid
 graph TB
-FE["前端应用<br/>apps/web"] --> GW["网关服务<br/>apps/gateway-service"]
-GW --> AUTH["认证服务<br/>apps/auth-service"]
-GW --> PLOT["地块服务<br/>apps/plot-service"]
-GW --> IOT["IoT设备服务<br/>apps/iot-service"]
-GW --> OPERATION["操作服务<br/>apps/operation-service"]
-GW --> OTHER["其他业务服务..."]
-FE --> TYPES["类型契约<br/>apps/web/src/types/index.ts"]
-SERVICES --> CONTRACTS["公共契约包<br/>packages/contracts/src/index.ts"]
-IOT --> SHARED["共享工具包<br/>packages/shared/src/authz.ts"]
-TESTING --> SMOKE["冒烟测试脚本<br/>scripts/*.mjs"]
-TS_CONFIG["TypeScript配置<br/>packages/tsconfig/base.json"]
-IOT --> BINDING["设备绑定模块<br/>device-binding.ts"]
+subgraph FE["前端 apps/web"]
+  VIEW["页面 views/*.vue"] --> API["API 分组层<br/>src/api/index.ts"]
+  API --> REQ["请求层<br/>src/utils/request.ts"]
+  TYPES["类型定义<br/>src/types/index.ts"] --> API
+  TYPES --> REQ
+  STORE["用户态 stores<br/>token / permissions"] --> REQ
+end
+REQ -->|"VITE_API_BASE_URL 或 /api/v1"| GW["网关<br/>gateway-service"]
+GW --> AUTHZ["网关鉴权<br/>authz.ts"]
+GW --> S1["auth-service :3001"]
+GW --> S2["plot-service :3002<br/>/plots 与 /zones"]
+GW --> S3["iot :3003 / telemetry :3004<br/>weather :3005 / decision :3006"]
+GW --> S4["operation :3007 / control :3008<br/>video :3009 / finance :3010"]
+GW --> S5["trace :3011 / message :3012<br/>file :3013 / platform :3014"]
+AUTHZ --> S1
+AUTHZ --> S5
 ```
 
 **图示来源**
+- [apps/web/src/api/index.ts](file://apps/web/src/api/index.ts)
 - [apps/web/src/utils/request.ts:5-11](file://apps/web/src/utils/request.ts#L5-L11)
-- [apps/gateway-service/src/http.ts:6-23](file://apps/gateway-service/src/http.ts#L6-L23)
-- [apps/auth-service/src/http.ts:14-20](file://apps/auth-service/src/http.ts#L14-L20)
-- [apps/plot-service/src/http.ts:40-104](file://apps/plot-service/src/http.ts#L40-L104)
-- [apps/iot-service/src/http.ts:39-136](file://apps/iot-service/src/http.ts#L39-L136)
-- [apps/operation-service/src/http.ts:44-55](file://apps/operation-service/src/http.ts#L44-L55)
-- [packages/contracts/src/index.ts:1-12](file://packages/contracts/src/index.ts#L1-L12)
-- [packages/tsconfig/base.json:1-24](file://packages/tsconfig/base.json#L1-L24)
+- [apps/web/vite.config.ts:16-29](file://apps/web/vite.config.ts#L16-L29)
+- [apps/gateway-service/src/http.ts:24-44](file://apps/gateway-service/src/http.ts#L24-L44)
+- [apps/gateway-service/src/authz.ts:170-177](file://apps/gateway-service/src/authz.ts#L170-L177)
 
 **章节来源**
-- [README.md:58-84](file://README.md#L58-L84)
+- [apps/web/src/api/index.ts](file://apps/web/src/api/index.ts)
+- [apps/web/vite.config.ts:16-29](file://apps/web/vite.config.ts#L16-L29)
 
 ## 核心组件
-- 前端请求封装：Axios实例、请求/响应拦截器、通用方法get/post/put/del
-- 网关服务：默认路由表、最长前缀匹配、下游转发、错误包装
-- 认证服务：登录、获取用户信息、登出、会话存储与过期控制
-- IoT设备服务：设备台账CRUD、控制指令下发、状态监控、权限验证、现场协议接入
-- 业务服务（以地块为例）：统计、边界、CRUD、分页、错误码与traceId透传
-- **合并预览服务**：预演地块合并的相邻判定、凸包面积计算和连通分组
-- 片区管理服务：片区CRUD、地块归属管理、地图视图聚合
-- 基础设施管线管理：管线CRUD、类型分类、几何数据处理、长度自动计算
-- **覆盖规划服务**：全地块覆盖式作业规划，自动计算牛耕式作业带路径
-- 导航规划服务：路径优化、里程计算、路网吸附
-- 消息模板系统：多主题模板、去重键生成、级别过滤
-- 类型契约：ApiResponse/PageResult等通用类型，以及领域模型与枚举
-- 权限验证：服务侧权限守卫、身份头透传、路径级权限覆盖
-- **归档过滤系统**：支持农事任务的NONE/ONLY/ALL归档状态筛选
-- **TypeScript编译配置**：严格模式、空值检查、模块解析等编译选项
-- **冒烟测试脚本**：端到端功能验证，包含undefined字段处理增强
-
-**更新** 新增了合并预览服务和归档过滤系统相关组件。
+- **API 分组层**：以业务服务为单位导出对象，方法名对应页面动作；在这一层完成参数清洗、字段改名与响应归一化，页面不再触碰后端列名
+- **请求层**：单例 Axios 实例（`baseURL`、全局 `timeout: 15000`、JSON 头），请求拦截器注入 `Authorization` 与 `X-Request-Id`，响应拦截器解析信封、放行 Blob、按状态码归类提示
+- **类型层**：`ApiResponse`/`PageResult` 通用信封，领域模型与枚举（含 `PlotChangeAction`、`AiEventType`、`DataAssetCategory`、`MonitorAlertKind`、`PredictionLevel` 等）
+- **网关**：默认路由表 + 最长前缀匹配 + 权限判定 + 可信身份头 + 流式透传响应
+- **认证服务**：会话发放/校验/续期/回收，角色权限与账号直授权限合并
+- **契约包**：`@agri/contracts` 提供 `ApiResponse`、`PageResult`、权限合并与序列化等跨端共享能力（网关与认证服务均直接引用）
 
 **章节来源**
-- [apps/web/src/utils/request.ts:5-109](file://apps/web/src/utils/request.ts#L5-L109)
-- [apps/gateway-service/src/http.ts:4-40](file://apps/gateway-service/src/http.ts#L4-L40)
-- [apps/auth-service/src/http.ts:6-20](file://apps/auth-service/src/http.ts#L6-L20)
-- [apps/iot-service/src/http.ts:39-136](file://apps/iot-service/src/http.ts#L39-L136)
-- [apps/iot-service/src/device-binding.ts:1-213](file://apps/iot-service/src/device-binding.ts#L1-L213)
-- [apps/plot-service/src/http.ts:9-104](file://apps/plot-service/src/http.ts#L9-L104)
-- [apps/plot-service/src/plot.service.ts:276-411](file://apps/plot-service/src/plot.service.ts#L276-L411)
-- [apps/plot-service/src/plot.service.ts:91-108](file://apps/plot-service/src/plot.service.ts#L91-L108)
-- [apps/operation-service/src/http.ts:77-78](file://apps/operation-service/src/http.ts#L77-L78)
-- [apps/operation-service/src/task.repository.ts:12](file://apps/operation-service/src/task.repository.ts#L12)
-- [packages/shared/src/authz.ts:66-80](file://packages/shared/src/authz.ts#L66-L80)
-- [packages/shared/src/utils.ts:29-34](file://packages/shared/src/utils.ts#L29-L34)
-- [packages/contracts/src/messages/message-template.ts:62-81](file://packages/contracts/src/messages/message-template.ts#L62-L81)
-- [apps/web/src/types/index.ts:1-313](file://apps/web/src/types/index.ts#L1-L313)
-- [packages/contracts/src/index.ts:1-12](file://packages/contracts/src/index.ts#L1-L12)
-- [packages/tsconfig/base.json:1-24](file://packages/tsconfig/base.json#L1-L24)
+- [apps/web/src/utils/request.ts:1-116](file://apps/web/src/utils/request.ts#L1-L116)
+- [apps/web/src/types/index.ts:1-20](file://apps/web/src/types/index.ts#L1-L20)
+- [apps/gateway-service/src/http.ts:24-44](file://apps/gateway-service/src/http.ts#L24-L44)
+- [apps/auth-service/src/http.ts:166-199](file://apps/auth-service/src/http.ts#L166-L199)
+- [packages/contracts/src/index.ts](file://packages/contracts/src/index.ts)
 
 ## 架构总览
-下图展示一次典型API调用的端到端流程：前端通过Axios发起请求，携带Authorization与X-Request-Id；网关根据路径前缀转发到对应服务；认证服务负责鉴权与会话；业务服务返回统一响应信封。
+一次典型调用的端到端流程：页面调用 API 分组方法 → API 层清洗参数并改名 → 请求层注入身份头与追踪号 → 网关鉴权并注入可信上下文 → 服务返回统一信封 → 响应拦截器拆出 `data` → API 层做响应侧映射。
 
 ```mermaid
 sequenceDiagram
-participant FE as "前端应用"
-participant AX as "Axios实例"
-participant GW as "网关服务"
-participant AUTH as "认证服务"
-participant IOT as "IoT设备服务"
-participant PLOT as "地块服务"
-participant OPERATION as "操作服务"
-FE->>AX : "GET /api/v1/devices?page=1&size=20"
-AX->>AX : "请求拦截器注入Authorization/X-Request-Id"
-AX->>GW : "HTTP请求(带Headers)"
-GW->>GW : "最长前缀匹配路由"
-GW->>IOT : "转发请求(透传Headers)"
-IOT->>IOT : "权限验证(authorizeRequest)"
-IOT-->>GW : "统一响应信封 ApiResponse"
-GW-->>AX : "透传响应体"
-AX->>AX : "响应拦截器解析code/success"
-AX-->>FE : "data或抛出错误"
-Note over FE,AX : "若code为未授权，前端提示并跳转登录"
+participant P as "页面"
+participant A as "API 分组层"
+participant R as "请求层(Axios)"
+participant G as "网关"
+participant U as "auth-service"
+participant B as "业务服务"
+P->>A : "plotApi.getList({page,keyword,type})"
+A->>A : "cleanParams + type→plotType / pageSize→size"
+A->>R : "get('/plots', params)"
+R->>R : "注入 Authorization / X-Request-Id"
+R->>G : "GET /api/v1/plots?..."
+G->>U : "内部接口解析 token 会话"
+G->>G : "按前缀+方法取权限码判定"
+G->>B : "转发并注入 x-user-id / x-tenant-id / x-permissions"
+B-->>G : "ApiResponse{code,data,traceId}"
+G-->>R : "透传状态码与响应体"
+R->>R : "校验 code/success，取 res.data"
+R-->>A : "PageResult 原始记录"
+A-->>P : "normalizePlot 后的 Plot"
 ```
 
 **图示来源**
-- [apps/web/src/utils/request.ts:13-35](file://apps/web/src/utils/request.ts#L13-L35)
-- [apps/web/src/utils/request.ts:37-86](file://apps/web/src/utils/request.ts#L37-L86)
-- [apps/gateway-service/src/http.ts:27-39](file://apps/gateway-service/src/http.ts#L27-L39)
-- [apps/iot-service/src/http.ts:47-48](file://apps/iot-service/src/http.ts#L47-L48)
+- [apps/web/src/api/index.ts:66-79](file://apps/web/src/api/index.ts#L66-L79)
+- [apps/web/src/utils/request.ts:13-56](file://apps/web/src/utils/request.ts#L13-L56)
+- [apps/gateway-service/src/http.ts:68-96](file://apps/gateway-service/src/http.ts#L68-L96)
+- [apps/gateway-service/src/authz.ts:81-108](file://apps/gateway-service/src/authz.ts#L81-L108)
+- [apps/auth-service/src/http.ts:154-165](file://apps/auth-service/src/http.ts#L154-L165)
 
 ## 详细组件分析
 
 ### 前端请求封装与拦截器
-- Axios实例配置：基础URL、超时、Content-Type
-- 请求拦截器：自动注入Authorization、X-User-Id、X-Request-Id
-- 响应拦截器：统一判断code/success，失败时显示消息；对401进行登录过期处理
-- 通用方法：get/post/put/del，泛型T保证类型安全
+
+**实例配置**：`baseURL` 取 `import.meta.env.VITE_API_BASE_URL`，缺省 `/api/v1`；全局 `timeout: 15000`；默认 `Content-Type: application/json`。开发期由 Vite 代理把 `/api/v1` 转发到网关 `http://localhost:8080`。
+
+**请求拦截器**：从 `localStorage` 读取 `token` 并注入 `Authorization: Bearer <token>`；生成 `X-Request-Id`（`Date.now()` + 随机串）用于链路追踪。前端**不注入** `x-user-id`/`x-tenant-id`/`x-permissions`——这些身份头由网关按会话解析结果覆盖，客户端自带值一律丢弃。
+
+**响应拦截器（成功分支）**：
+1. `response.config.responseType === 'blob'` 时直接返回原始数据，跳过 JSON 信封解析（文件下载）
+2. 否则读取 `response.data`，兼容多种成功写法：`code` 为 `0`、`'0'`、`'OK'` 或 `success === true`
+3. 信封失败时 `ElMessage.error(res.message || '请求失败')`；若 `code` 为 `401/'401'/'UNAUTHORIZED'`，弹出确认框引导重新登录，清除 `token` 后跳转 `/login`
+4. 成功时返回 `res.data !== undefined ? res.data : res`，即页面拿到的是业务数据而非整个信封
+5. 该分支以 `new Error(message)` 拒绝，页面 `catch` 得到的是包装后的错误
+
+**响应拦截器（错误分支）**：按 HTTP 状态码归类提示，并对特定状态原样回显服务端 `message`：
+
+| 状态码 | 提示来源 | 附加动作 |
+| --- | --- | --- |
+| 400 | 固定文案"请求参数错误" | — |
+| 401 | `error.response.data?.message`，缺省"未授权，请登录" | 清除 `token` 与 `userInfo`；仅在本地原本有 token 且当前不在 `/login` 时跳转登录页（登录接口自身失败不跳转，保留服务端提示） |
+| 403 | `data?.message`，缺省"无权限执行该操作" | — |
+| 404 | 固定文案"请求资源不存在" | — |
+| 409 | `data?.message`，缺省"操作冲突，请检查后重试" | 编码重复、片区下仍有地块、作业联锁等原因直接展示 |
+| 500 | 固定文案"服务器内部错误" | — |
+| 其他 | `请求错误: <status>` | — |
+| 有请求无响应 | "服务器无响应" | — |
+| 其余 | "网络错误" | — |
+
+错误分支统一 `ElMessage.error(message)` 后 `Promise.reject(error)`，把原始 Axios 错误继续抛给调用方。
+
+**通用方法**：`request/get/post/put/del` 均为泛型 `<T>`，并且最后一个参数接受可选 `AxiosRequestConfig`，因此调用方可按单次请求覆盖 `timeout`、`responseType`、`headers`（API 分组层已在使用该能力）。
 
 ```mermaid
 flowchart TD
-Start(["发起请求"]) --> Build["构建Axios请求"]
-Build --> ReqIntercept["请求拦截器<br/>注入Headers"]
-ReqIntercept --> Send["发送HTTP请求"]
-Send --> RespIntercept["响应拦截器<br/>解析code/success"]
-RespIntercept --> Success{"是否成功?"}
-Success --> |是| ReturnData["返回data字段"]
-Success --> |否| HandleError["显示错误/跳转登录"]
-HandleError --> Reject["Promise.reject"]
-ReturnData --> End(["结束"])
+Start(["调用 API 分组方法"]) --> Clean["API 层：cleanParams + 字段改名"]
+Clean --> Req["请求拦截器<br/>Authorization / X-Request-Id"]
+Req --> Send["发送 HTTP 请求"]
+Send --> Blob{"responseType === 'blob' ?"}
+Blob --> |是| Raw["返回原始 Blob 数据"]
+Blob --> |否| Env{"code 为 0/'0'/'OK'<br/>或 success === true ?"}
+Env --> |是| Data["返回 res.data（无 data 则返回 res）"]
+Env --> |否| EnvelopeErr["提示 res.message<br/>401 引导重新登录"]
+Send --> HttpErr{"HTTP 层异常?"}
+HttpErr --> |是| Switch["按状态码取提示<br/>401/403/409 回显服务端 message"]
+Switch --> Reject["ElMessage.error + reject(error)"]
+Raw --> End(["交给页面"])
+Data --> End
+EnvelopeErr --> End
 Reject --> End
 ```
 
 **图示来源**
 - [apps/web/src/utils/request.ts:5-11](file://apps/web/src/utils/request.ts#L5-L11)
-- [apps/web/src/utils/request.ts:13-35](file://apps/web/src/utils/request.ts#L13-L35)
-- [apps/web/src/utils/request.ts:37-86](file://apps/web/src/utils/request.ts#L37-L86)
+- [apps/web/src/utils/request.ts:13-28](file://apps/web/src/utils/request.ts#L13-L28)
+- [apps/web/src/utils/request.ts:30-56](file://apps/web/src/utils/request.ts#L30-L56)
+- [apps/web/src/utils/request.ts:57-92](file://apps/web/src/utils/request.ts#L57-L92)
+- [apps/web/src/utils/request.ts:96-116](file://apps/web/src/utils/request.ts#L96-L116)
 
 **章节来源**
-- [apps/web/src/utils/request.ts:5-109](file://apps/web/src/utils/request.ts#L5-L109)
+- [apps/web/src/utils/request.ts:1-116](file://apps/web/src/utils/request.ts#L1-L116)
+- [apps/gateway-service/src/http.ts:83-94](file://apps/gateway-service/src/http.ts#L83-L94)
+- [apps/web/vite.config.ts:16-29](file://apps/web/vite.config.ts#L16-L29)
 
-### 网关服务路由与转发
-- 默认路由表：按前缀映射到各业务服务地址
-- 最长前缀优先匹配：避免更具体路径被短前缀抢先匹配
-- 透传上下文：Authorization、X-Request-Id、X-Tenant-Id、X-User-Id等
-- 错误包装：下游不可用返回GATEWAY-502
+### API 层分组与字段映射
+API 层的核心约定是"字段口径只改一次"：页面用熟悉的字段名，后端列名与默认值在 `apps/web/src/api/index.ts` 内完成转换。
+
+**参数清洗**：`cleanParams` 遍历入参，剥掉 `undefined`、`null` 与空串后返回新对象（入参为空时返回 `undefined`）。这避免了发出 `?keyword=&type=` 这类空条件——它们在服务端会被当作有效过滤值参与匹配。绝大多数列表方法（`plotApi.getList`、`iotApi.getDevices`、`platformApi.getDataAssets`、`telemetryApi.getAlerts`、`operationApi.getTasks`、`controlApi.getCommands`、`videoApi.getRecordings`、`messageApi.getList`、`financeApi.getEntries` 等）都先过 `cleanParams`。
+
+**地块列表映射**：`plotApi.getList` 解构出 `pageSize/type/status`，改写为 `size/plotType/plotStatus` 后再清洗发送；返回后对 `items` 逐条 `normalizePlot`。
+
+**响应归一化 `normalizePlot`**：兼容后端两种写法并给出缺省值——`id` 回退 `parcelId` 再回退 `parcelCode`；`name` 回退 `parcelName` 再回退编码；`areaMu` 强制转数字缺省 0；`type` 取 `plotType ?? type ?? 'FIELD'`；`status` 取 `plotStatus ?? status ?? 'DRAFT'`；`updatedAt` 回退 `createdAt`。`getById/create/update/patch/transfer/merge/split` 以及 `zoneApi.getDetail/assignPlot/removePlot` 复用同一函数，页面看到的字段名恒定。
 
 ```mermaid
-flowchart TD
-In(["收到请求"]) --> Parse["解析URL与Headers"]
-Parse --> Match["最长前缀匹配路由"]
-Match --> Found{"找到路由?"}
-Found --> |否| NotFound["返回GATEWAY-404"]
-Found --> |是| Forward["构造下游请求并转发"]
-Forward --> Upstream{"下游可用?"}
-Upstream --> |是| ProxyResp["透传状态码与响应体"]
-Upstream --> |否| GatewayErr["返回GATEWAY-502"]
-ProxyResp --> Out(["返回响应"])
-GatewayErr --> Out
-NotFound --> Out
+graph LR
+P["页面字段<br/>pageSize / type / status<br/>parcelName / plotType"] --> L["API 层<br/>cleanParams + 改名"]
+L --> Q["查询串<br/>size / plotType / plotStatus"]
+Q --> SVC["服务返回原始记录"]
+SVC --> N["normalizePlot<br/>name / type / status / areaMu"]
+N --> P
 ```
 
 **图示来源**
-- [apps/gateway-service/src/http.ts:6-23](file://apps/gateway-service/src/http.ts#L6-L23)
-- [apps/gateway-service/src/http.ts:27-39](file://apps/gateway-service/src/http.ts#L27-L39)
+- [apps/web/src/api/index.ts:22-31](file://apps/web/src/api/index.ts#L22-L31)
+- [apps/web/src/api/index.ts:66-79](file://apps/web/src/api/index.ts#L66-L79)
+- [apps/web/src/api/index.ts:283-297](file://apps/web/src/api/index.ts#L283-L297)
 
 **章节来源**
-- [apps/gateway-service/src/http.ts:4-40](file://apps/gateway-service/src/http.ts#L4-L40)
+- [apps/web/src/api/index.ts:22-31](file://apps/web/src/api/index.ts#L22-L31)
+- [apps/web/src/api/index.ts:66-79](file://apps/web/src/api/index.ts#L66-L79)
+- [apps/web/src/api/index.ts:283-316](file://apps/web/src/api/index.ts#L283-L316)
 
-### 认证服务与Token管理
-- 登录：用户名密码校验，生成随机token，写入内存会话Map，设置过期时间
-- 用户信息：校验Authorization中的Bearer token，返回脱敏用户信息
-- 登出：删除对应token会话
-- 鉴权：authorized函数检查token存在性与过期时间
+### 地块写操作的调用口径
+地块写操作被拆成多个入口，每个入口对应一套明确的字段发送规则，选错会直接造成数据丢失：
+
+- **`create`（表单建档）**：经 `toPlotServiceInput` 组装。`regionCode` 非 6 位数字时回落 `511723`；`farm` 取 `villageCode` 末尾 6 位或 `000001`；`area` 固定 `01`，`parcel` 由时间戳派生；档案字段按后端列名发送（`parcelName`、`plotType`、可选 `plotStatus`、`farmId`）；边界由 `coordinatesToGeom` 生成
+- **`createFromMap`（地图建档）**：只提交名称/类型/面积/边界（可选 `zoneCode`），区划与编码分段走默认值，状态由服务端置为种植中——避免地图入口被迫编造行政区划与编码
+- **`update`（表单编辑）**：经 `toPlotServicePatch` 组装，**空串也要发送**：后端把空串解释为"清空该字段"，若剥掉这些键就退化成"不改动"。因此未填写的 `soilType/currentCrop/ownerName/ownerPhone/remark` 会被清空；仅当 `coordinates` 至少 3 点时才带 `geom`，防止老地块被默认矩形覆盖
+- **`patch`（局部更新）**：只发送传入字段（`parcelName/areaMu/plotType/zoneCode/geom`），地图改边界必须用它，不能用 `update`
+- **`transfer`（权属流转）**：`POST /plots/{code}/transfer`，仅提交 `ownerName/ownerPhone/reason`，服务端写 `TRANSFER` 变更留痕，档案其余字段不动
+- **`batchDelete`（批量删除）**：用 `Promise.allSettled` 等待全部 `DELETE` 结束，再汇总为 `{ succeededCodes, failedCodes }`——单个失败既不掩盖已删除的地块，也不提前中断整批
+- **`mergePreview` / `merge` / `split`**：预演与真实合并使用同一套相邻判定与凸包面积，只算不写；预演结果回显 `sourceAreaMu`、`hullAreaMu`、`deltaMu`（凸包比源地块台账面积多出的中间空地）、`adjacent`、`groups`、`toleranceM`、`geom`。真实合并要求边界相邻，不相邻时服务端返回 409 并列出分成几组；拆分提交页面绘制的子块边界，默认归档原地块
+- **`getBounds` / `getStats`**：一张图全量边界（不分页）与看板汇总
+
+**几何转换**：`toPolygonGeom` 把 `[经度, 纬度]` 顶点闭合成 `Polygon`，坐标顺序为 `[lng, lat]`，`srid` 统一为 CGCS2000 的 `4490`。
+
+```mermaid
+flowchart TD
+S["选择写入口"] --> C{"操作类型?"}
+C --> |表单新增| IN["toPlotServiceInput<br/>补默认区划/编码 + 空串不发"]
+C --> |地图新增| MAP["createFromMap<br/>只给名称/类型/面积/边界"]
+C --> |表单编辑| PT["toPlotServicePatch<br/>空串照发=清空字段"]
+C --> |改边界/属性| P2["patch<br/>只发传入字段"]
+C --> |改负责人| TR["transfer<br/>服务端写 TRANSFER 留痕"]
+C --> |批量删除| BD["Promise.allSettled<br/>succeededCodes / failedCodes"]
+```
+
+**图示来源**
+- [apps/web/src/api/index.ts:66-107](file://apps/web/src/api/index.ts#L66-L107)
+- [apps/web/src/api/index.ts:108-149](file://apps/web/src/api/index.ts#L108-L149)
+- [apps/web/src/api/index.ts:299-342](file://apps/web/src/api/index.ts#L299-L342)
+
+**章节来源**
+- [apps/web/src/api/index.ts:66-149](file://apps/web/src/api/index.ts#L66-L149)
+- [apps/web/src/api/index.ts:299-342](file://apps/web/src/api/index.ts#L299-L342)
+
+### 片区与空间台账接口
+- **`zoneApi.getList`**：片区台账列表，返回 `ZoneSummary`（地块数 `plotCount`、面积 `areaMu` 汇总，不含几何）
+- **`zoneApi.getMap`**：一张图专用，额外返回成员地块外轮廓的**凸包 `hull`** 与**中心点 `centroid`**
+- **`zoneApi.getDetail`**：详情返回的成员地块是服务端原始记录（字段为 `parcelName`），在此处 `normalizePlot` 后再给页面，保证与列表口径一致
+- **`zoneApi.assignPlot` / `removePlot`**：地块划入/移出片区，直接改地块归属（不建关联表），返回归一化后的 `Plot`
+- **`infra-lines`**：`getInfraLines` 支持按 `lineType/plotCode/enabled/machine/template` 过滤（同样过 `cleanParams`）；`createInfraLine` 提交 `LineString` 几何与台账属性；`updateInfraLine` 为局部更新，只发传入字段，改 `geom` 时服务端按新折点重算 `lengthM`，`widthM/speedLimitKmh` 传 `null` 表示清除登记；`createInfraLineFromTemplate` 从模板复制几何与属性建档（副本自身不再是模板）；`deleteInfraLine` 删除
+- **`seasons`**：`getSeasons` 按地块返回轮作正序（不传 `plotCode` 则跨地块列最近茬口），可过滤 `crop/seasonYear/status`；`createSeason`、`updateSeason`（局部更新）、`deleteSeason`
+- **`getHistory`**：地块变更历史，追加式留痕、倒序返回（最近在前），元素为 `PlotChangeLog`
+
+`InfraLine`、`PlotZone`、`ZoneSummary` 与 `GeoPolygon/GeoLineString` 定义在 API 层文件内（`InfraLineType`、`MachineType` 从 `@/types` 转出以保持既有引用路径）。
+
+**图示来源**
+- [apps/web/src/api/index.ts:158-193](file://apps/web/src/api/index.ts#L158-L193)
+- [apps/web/src/api/index.ts:198-281](file://apps/web/src/api/index.ts#L198-L281)
+
+**章节来源**
+- [apps/web/src/api/index.ts:158-193](file://apps/web/src/api/index.ts#L158-L193)
+- [apps/web/src/api/index.ts:198-281](file://apps/web/src/api/index.ts#L198-L281)
+
+### 新增端点的分组封装
+以下端点封装按服务归属分组，路径均取自 API 层实现：
+
+| 分组 | 端点（相对 `/api/v1`） | 说明 |
+| --- | --- | --- |
+| `authApi` | `/auth/login`、`/auth/refresh`、`/auth/userinfo`、`/auth/logout`、`/auth/users` 分页与增改删、`/auth/users/{id}/password` | 账号管理与登录账号同一份数据 |
+| `iotApi` | `/devices`、`/devices/{id}`、`/devices/field-access` | 现场接入目录由服务端给出协议、寄存器剖面与端口/单元标识/超时缺省值，前端不复制这些常量；`binding` 缺省项由服务端按 `defaults` 补齐 |
+| `controlApi` | `/control/commands`、`/control/commands/{id}/cancel`、`/control/device/dispatch`、`/control/device/receipt`、`/control/irrigation-plans`、`/control/authorizations` | 人工下发与方案预演带 `X-Confirm-Action: CONFIRM` 二次确认头；取消仅对未领取（QUEUED）指令有效，已下发指令服务端回 409；回执状态 `ACKED/PAUSED/DONE/FAILED`；暂停恢复通过 `sendCommand` 的 `PAUSE/RESUME` + `parameters.targetCommandId` 表达；授权列表为空表示未启用范围管控 |
+| `operationApi` | `/farm-tasks`（含 `/queue`、`/{id}/conflicts`、`/{id}/weather-conflicts`、`/{id}/status`、`/{id}/history`）、`/operations/path-plan`、`/operations/path-plans`、`/operations/coverage-plan`、`/operations/coverage-plans`、`/operations/variable-rate-plan`、`/operations/variable-rate-plans` | 状态流转必须带当前 `version` 防并发覆盖；导航最近邻排站 + 2-opt，覆盖式按幅宽铺作业带，变量方案按长势网格逐带定速率 |
+| `telemetryApi` | `/telemetry/growth-grid`、`/telemetry/growth-stages`、`/telemetry/quality-logs`、`/telemetry/overview`、`/telemetry/pests/*`、`/telemetry/disasters/*`、`/telemetry/rules` | 长势网格由设备最新读数 + 安装坐标 IDW 插值，`cells` 为空即无数据降级；`boundary/samples` 以 `JSON.stringify` 后作为查询参数发送；质量日志标记 `OUT_OF_RANGE/STUCK_VALUE/TIMESTAMP_ANOMALY` |
+| `decisionApi` | `/decision/ask`、`/decision/knowledge`（增改删）、`/decision/predictions`、`/decision/predictions/run` | 问答返回 `answer/sources/confidence/mode`（`ai` 或 `rule`）；知识条目更新为整行覆盖 |
+| `weatherApi` | `/weather/sync-status`、`/weather/sync-now`、`/weather/forecast`、`/weather/forecast/hourly`、`/weather/realtime`、`/weather/alerts`、`/weather/history`、`/weather/advice`、`/weather/metrics` | 强制同步绕过日调用上限，需 `weather:sync` 权限 |
+| `videoApi` | `/video/cameras`、`/video/cameras/{id}/ptz`、`/video/ptz-commands`、`/video/ptz-commands/{id}/retry`、`/video/recordings`、`/video/recording-archives`、`/video/ai-events`、`/video/ai-events/{id}/retry` | 录像留档登记事件前后窗口切片；云台与 AI 事件转发失败保留记录并可人工重试 |
+| `messageApi` | `/messages`、`/messages/unread-count`、`/messages/{id}/read`、`/messages/{id}/ignore`、`/messages/{id}/dispatch`、`/messages/preferences`、`/messages/preferences/{topic}` | 忽略与派单都顺带标已读且互斥，仅 `ALERT` 可派单；`MessageQuery.ignored` 控制只回查已忽略或排除已忽略 |
+| `platformApi` | `/platform/roles`、`/platform/permissions`、`/platform/data-assets`、`/platform/data-dictionary`、`/platform/backups`（含 `/run`、`/{id}/restore`、`/{id}/download`、`/{id}/download/{part}`）、`/platform/monitor/status|alerts|rules|check` | 资产编码与字典条目的所属资产/指标标识不可改；字典条目不可改所属资产 |
+
+> 说明：`deviceApi`、`farmTaskApi`、`dashboardApi` 是保留的旧口径封装。`deviceApi.getList` 与 `deviceApi.getById` 直接透传参数、不做清洗与编码；`dashboardApi` 指向 `/dashboard/*`，而网关默认路由表未登记 `/api/v1/dashboard` 前缀，因此这些调用会命中 `GATEWAY-404`，新页面应改用 `iotApi`、`operationApi` 与 `telemetryApi`。
+
+**章节来源**
+- [apps/web/src/api/index.ts](file://apps/web/src/api/index.ts)
+- [apps/gateway-service/src/http.ts:24-44](file://apps/gateway-service/src/http.ts#L24-L44)
+
+### 长耗时调用与文件下载
+备份与恢复由服务端执行代码打包与 `pg_dump`/`pg_restore`，耗时远超全局 15 秒超时，因此超时放宽做成**按调用点**生效而非抬高全局值：
+
+- API 层 `platformApi.runBackup(data?, config?)` 与 `restoreBackup(id, data?, config?)` 的第二个参数就是 `AxiosRequestConfig`，原样透传给 `post`
+- 页面在调用时传 `{ timeout: 300000 }`（5 分钟），使长任务不被全局 15s 提前中断
+- 结果结构为 `BackupRunResult{exitCode,stdout,stderr,command}`，页面按 `exitCode === 0` 判定成功，`stderr` 非空时降级为警告提示
+- `downloadBackup` / `downloadBackupPart` 通过 `request` 直接指定 `responseType: 'blob'` 并同样接受可选 `config`；响应拦截器对 blob **提前返回原始数据**，不再尝试按信封解析（否则二进制内容会被当成 `code` 缺失而报错）
+- 网关侧不缓冲整包：读取上游 `content-type` 与 `content-disposition/content-length/cache-control/x-content-type-options` 后原样回写，并用 `Readable.fromWeb(...).pipe(response)` 流式转发，页面再用本地 `saveBlob` 触发浏览器下载
+
+```mermaid
+sequenceDiagram
+participant V as "备份页面 Backup.vue"
+participant P as "platformApi"
+participant R as "请求层"
+participant G as "网关"
+participant S as "platform-service"
+V->>P : "runBackup(payload, {timeout : 300000})"
+P->>R : "post('/platform/backups/run', payload, config)"
+R->>G : "HTTP 请求(单次超时 300s)"
+G->>S : "转发"
+S-->>V : "BackupRunResult{exitCode,...}"
+V->>P : "downloadBackup(id)"
+P->>R : "request({responseType : 'blob'})"
+G->>G : "透传下载响应头 + 流式转发"
+R->>R : "拦截器识别 blob，返回原始数据"
+R-->>V : "Blob → saveBlob 触发下载"
+```
+
+**图示来源**
+- [apps/web/src/api/index.ts:480-497](file://apps/web/src/api/index.ts#L480-L497)
+- [apps/web/src/utils/request.ts:30-35](file://apps/web/src/utils/request.ts#L30-L35)
+- [apps/web/src/utils/request.ts:96-116](file://apps/web/src/utils/request.ts#L96-L116)
+- [apps/web/src/views/system/Backup.vue:149-240](file://apps/web/src/views/system/Backup.vue#L149-L240)
+- [apps/gateway-service/src/http.ts:97-109](file://apps/gateway-service/src/http.ts#L97-L109)
+
+**章节来源**
+- [apps/web/src/api/index.ts:480-497](file://apps/web/src/api/index.ts#L480-L497)
+- [apps/web/src/views/system/Backup.vue:149-240](file://apps/web/src/views/system/Backup.vue#L149-L240)
+- [apps/web/src/utils/request.ts:30-35](file://apps/web/src/utils/request.ts#L30-L35)
+- [apps/gateway-service/src/http.ts:97-109](file://apps/gateway-service/src/http.ts#L97-L109)
+
+### 网关路由、鉴权与转发
+- **路由表**：`defaultRoutes()` 按前缀映射到服务地址，地址来自环境变量（`AUTH_SERVICE_URL`、`PLOT_SERVICE_URL` 等）。`/api/v1/zones` 与 `/api/v1/plots` 同指 plot-service（片区是地块主数据的一部分）；`/api/v1/farm-tasks` 与 `/api/v1/operations` 同指 operation-service
+- **最长前缀匹配**：路由按前缀长度降序排序后取首个匹配，避免 `/plots` 抢先匹配 `/plots/bounds`；路径末尾斜杠会被规范化，未命中返回 `GATEWAY-404`
+- **健康检查**：`GET /health` 直接返回 `{ code: "OK", data: { status: "ok", service: "gateway" }, timestamp }`，属公开路径
+- **鉴权判定**：`resolveRouteRule(method, pathname)` 决定该请求属于公开、仅需登录、需权限码还是回调凭证
+  - 公开：`/health`、`POST /api/v1/auth/login`
+  - 回调路径（设备/算法直连，允许有写权限的用户人工上报）：`telemetry/report`、`telemetry/pest-events`、`telemetry/ai-events`、`video/ai-events`、`control/device/dispatch`、`control/device/receipt`
+  - 仅需登录：`auth/userinfo`、`auth/logout`、`platform/tenant`、`platform/permissions`
+  - 专项权限码：`auth/users*`→`system:user`、`platform/roles*`→`system:role`、`platform/audit-logs*`→`system:audit`、`platform/backups*`→`system:backup`、`platform/data-assets*` 与 `platform/data-dictionary*`→`system:data`、`weather/sync-now`→`weather:sync`
+  - 其余按前缀读写映射：GET/HEAD 取 `read` 码，写方法取 `write` 码（如 `/plots`→`plot:read`/`plot:write`，`/control`、`/video`→`device:read`/`device:control`）
+- **会话与角色解析**：会话来自 auth-service 内部接口，角色权限来自 platform-service 内部接口，两者分别有默认 5 秒与 10 秒的内存缓存，避免每请求回查；权限不足统一返回 `无权限执行该操作（需要 <code>）`
+- **可信身份头**：下游收到 `content-type`、`authorization`、`x-request-id`、`x-confirm-action`、`x-device-token` 以及由网关解析结果生成的 `x-tenant-id`、`x-user-id`、`x-permissions`（权限列表经 `serializePermissions` 序列化）。客户端自带的 `x-user-id`/`x-tenant-id`/`x-permissions` 一律丢弃，仅在未启用鉴权（测试模式）时才透传客户端租户
+- **响应与异常**：非 GET/HEAD 才读取并转发请求体；上游状态码与响应体透传，下载相关头保留；下游不可达时包装为 `GATEWAY-502`
+
+```mermaid
+flowchart TD
+In(["收到请求"]) --> Health{"GET /health ?"}
+Health --> |是| HE["返回 code OK"]
+Health --> |否| Rule["resolveRouteRule<br/>公开 / 登录 / 权限码 / 回调"]
+Rule --> Authz{"启用 authorizer ?"}
+Authz --> |否| Match
+Authz --> |是| Resolve["解析会话 + 角色权限<br/>（5s / 10s 缓存）"]
+Resolve --> Allow{"allowed ?"}
+Allow --> |否| Deny["GATEWAY-401 / 403 / 502"]
+Allow --> |是| Match["最长前缀匹配路由"]
+Match --> Found{"命中前缀 ?"}
+Found --> |否| NF["GATEWAY-404 接口不存在"]
+Found --> |是| Fwd["转发 + 注入可信身份头"]
+Fwd --> Up{"上游可达 ?"}
+Up --> |否| GW502["GATEWAY-502 下游服务不可用"]
+Up --> |是| Stream["回写状态码 + 下载响应头<br/>流式 pipe 转发"]
+```
+
+**图示来源**
+- [apps/gateway-service/src/http.ts:24-44](file://apps/gateway-service/src/http.ts#L24-L44)
+- [apps/gateway-service/src/http.ts:57-81](file://apps/gateway-service/src/http.ts#L57-L81)
+- [apps/gateway-service/src/http.ts:83-112](file://apps/gateway-service/src/http.ts#L83-L112)
+- [apps/gateway-service/src/authz.ts:44-62](file://apps/gateway-service/src/authz.ts#L44-L62)
+- [apps/gateway-service/src/authz.ts:81-108](file://apps/gateway-service/src/authz.ts#L81-L108)
+
+**章节来源**
+- [apps/gateway-service/src/http.ts:15-114](file://apps/gateway-service/src/http.ts#L15-L114)
+- [apps/gateway-service/src/authz.ts:4-177](file://apps/gateway-service/src/authz.ts#L4-L177)
+
+### 认证授权流程、Token 管理与会话维护
+**Token 发放**：`POST /api/v1/auth/login` 校验用户名密码（失败 401"用户名或密码错误"），账号被停用返回 403"账号已停用，请联系管理员"；登录时顺带把旧散列就地升级。校验通过后生成会话 token 并写入 `SessionRepository`，返回 `{ token, expiresIn, user }`，其中 `user` 为不含口令散列且带有效权限的账号视图。有效期取 `AUTH_SESSION_TTL_SECONDS`（最小 60 秒），缺省 7200 秒。会话存储以 `SessionRepository` 抽象：注入 SQL 实现时重启后 token 仍有效，缺省内存实现行为一致。
+
+**Token 使用与续期**：`GET /api/v1/auth/userinfo` 经 `authorized()` 校验 Bearer token、会话存在性与账号状态（禁用即失效）；`POST /api/v1/auth/logout` 删除会话。`POST /api/v1/auth/refresh` 为**滑动续期**：沿用同一 token 只延长到期时间，因此前端并发请求不会互相踢下线；若账号已不可用则顺手回收该会话。前端对应封装为 `authApi.refreshToken()`。
+
+**网关侧解析**：网关不自行维护会话表，而是携带 `x-internal-token` 调用 `POST /api/v1/internal/auth/session` 用 token 换取 `userId/tenantId/roles/permissions/expiresAt`。
+
+**有效权限**：`effectivePermissions` 先取账号直授权限，再向 platform-service 内部接口按角色码回查并合并；管理员持有 `*` 时不回查；平台不可用或回查超时（1.5 秒）时退回直授权限，避免登录被下游拖垮。
+
+**会话回收**：删除账号与重置口令都会 `removeByUser`，使已发放 token 立即失效；内置管理员与被删账号为当前登录用户时返回 409。
+
+**前端会话维护**：登录成功后 `userStore.setToken` 写入 `localStorage.token`、`setUserInfo` 写入 `userInfo`；请求拦截器据此注入 `Authorization`。路由守卫先检查 token（`requiresAuth !== false` 时缺 token 直接进 `/login`），再按 `to.meta.permission` 与本地缓存权限判定，未授权直接进 `/403`（避免页面渲染后被接口拒绝）。权限匹配规则与契约层一致：`*` 表示全部，`领域:*` 表示该领域全部，其余精确匹配。
 
 ```mermaid
 sequenceDiagram
 participant FE as "前端"
 participant GW as "网关"
-participant AUTH as "认证服务"
-FE->>AUTH : "POST /api/v1/auth/login {username,password}"
+participant AUTH as "auth-service"
+participant PLAT as "platform-service"
+FE->>AUTH : "POST /auth/login {username,password}"
+AUTH->>PLAT : "内部接口按角色码取权限(1.5s 超时)"
+AUTH-->>FE : "{token, expiresIn, user(含 permissions)}"
+FE->>FE : "setToken/setUserInfo 写 localStorage"
+FE->>GW : "GET /api/v1/plots (Bearer token)"
+GW->>AUTH : "POST /internal/auth/session {token}"
+AUTH-->>GW : "userId / tenantId / roles / permissions"
+GW->>GW : "按前缀+方法判定权限码"
+GW-->>FE : "403 无权限执行该操作（需要 plot:read）"
+FE->>AUTH : "POST /auth/refresh（滑动续期，沿用同一 token）"
 AUTH-->>FE : "{token, expiresIn, user}"
-FE->>FE : "localStorage.setItem('token')"
-FE->>GW : "GET /api/v1/auth/userinfo (Authorization : Bearer token)"
-GW->>AUTH : "转发请求(透传Authorization)"
-AUTH->>AUTH : "校验token与过期时间"
-AUTH-->>GW : "返回脱敏用户信息"
-GW-->>FE : "透传响应"
+AUTH->>AUTH : "删号 / 改密 → removeByUser 回收全部会话"
 ```
 
 **图示来源**
-- [apps/auth-service/src/http.ts:6-20](file://apps/auth-service/src/http.ts#L6-L20)
+- [apps/auth-service/src/http.ts:31-43](file://apps/auth-service/src/http.ts#L31-L43)
+- [apps/auth-service/src/http.ts:60-79](file://apps/auth-service/src/http.ts#L60-L79)
+- [apps/auth-service/src/http.ts:154-199](file://apps/auth-service/src/http.ts#L154-L199)
+- [apps/auth-service/src/http.ts:232-254](file://apps/auth-service/src/http.ts#L232-L254)
+- [apps/gateway-service/src/authz.ts:81-108](file://apps/gateway-service/src/authz.ts#L81-L108)
+- [apps/web/src/stores/index.ts:15-37](file://apps/web/src/stores/index.ts#L15-L37)
+- [apps/web/src/router/index.ts:255-269](file://apps/web/src/router/index.ts#L255-L269)
+- [apps/web/src/api/index.ts:34-46](file://apps/web/src/api/index.ts#L34-L46)
 
 **章节来源**
-- [apps/auth-service/src/http.ts:6-20](file://apps/auth-service/src/http.ts#L6-L20)
+- [apps/auth-service/src/http.ts:13-254](file://apps/auth-service/src/http.ts#L13-L254)
+- [apps/gateway-service/src/authz.ts:4-177](file://apps/gateway-service/src/authz.ts#L4-L177)
+- [apps/web/src/stores/index.ts:1-74](file://apps/web/src/stores/index.ts#L1-L74)
+- [apps/web/src/utils/permission.ts:1-29](file://apps/web/src/utils/permission.ts#L1-L29)
+- [apps/web/src/router/index.ts:255-269](file://apps/web/src/router/index.ts#L255-L269)
 
-### IoT设备管理API
-- 健康检查：/health
-- 设备列表：/api/v1/devices GET，支持分页、关键词、类型、状态、地块筛选
-- 设备详情：/api/v1/devices/{id} GET
-- 创建设备：/api/v1/devices POST，支持设备编号、名称、类型、状态、地块绑定
-- 更新设备：/api/v1/devices/{id} PUT，支持部分更新，不允许修改设备编号
-- 删除设备：/api/v1/devices/{id} DELETE
-- 控制指令：/api/v1/devices/{id}/commands POST，异步下发控制命令
-- **现场接入目录**：/api/v1/devices/field-access GET，返回协议、剖面与缺省值
-- 权限验证：需要device:read和device:control权限
+### 响应信封、参数校验与数据格式化
+**统一信封**：前端 `ApiResponse<T>` 定义为 `code`（`number | string`）、`message`、`data`、可选 `success`、可选 `requestId`、`timestamp`；`PageResult<T>` 为 `items/total/page/size`，并保留 `list?`、`pageSize?` 兼容旧服务。服务端侧，网关的错误响应为 `{ code, message, data: null, timestamp }`，认证服务额外用 `traceId` 透传 `X-Request-Id`（缺省自建 UUID）并在错误时把 `code` 写成 `AUTH-<status>`，成功写 `OK`——响应拦截器的 `'OK'` 兼容分支正是为此保留。
 
-```mermaid
-classDiagram
-class DeviceHttpServer {
-+createIotHttpServer(dependencies)
--trace(request) string
--send(response, status, data, traceId, message) void
--authorizeRequest(req, policy) AuthzDenial|null
-}
-class DeviceRepository {
-+list(filter) Promise~Device[]~
-+find(id) Promise~Device~
-+findByDeviceNo(deviceNo) Promise~Device~
-+create(input) Promise~Device~
-+update(id, input) Promise~Device~
-}
-class Device {
-+id
-+deviceNo
-+name
-+type
-+status
-+plotCode
-+protocol
-+binding
-+lastSeenAt
-+createdAt
-+updatedAt
-}
-DeviceHttpServer --> DeviceRepository : "使用"
-DeviceRepository --> Device : "操作"
-```
+**参数校验三处收口**：
+1. 页面表单规则（如登录页用户名/密码必填）先做本地校验
+2. API 层 `cleanParams` 去掉空条件，写操作入口决定"省略 = 不改"还是"空串 = 清空"
+3. 服务端做权威校验，400 携带可直接展示的中文原因（用户名格式、密码长度、状态取值非法、请求体必须是 JSON 对象等），401/403/409 的 `message` 由拦截器原样回显
 
-**图示来源**
-- [apps/iot-service/src/http.ts:39-136](file://apps/iot-service/src/http.ts#L39-L136)
-- [apps/iot-service/src/device.repository.ts:78-86](file://apps/iot-service/src/device.repository.ts#L78-L86)
+**数据格式化**：列表项在 API 层统一 `normalizePlot`；`split/merge` 返回的 `plots/plot` 同样归一化；`zoneApi.getDetail` 只在其 `plots` 存在时替换；财务、遥测、监控等只读接口直接把服务端字段交给页面绑定（如 `FinanceReport.months/categories/plots`、`PestStats.byLevel/byType/byPlot`、`CoveragePlan.coverageRatio`）。
 
 **章节来源**
-- [apps/iot-service/src/http.ts:39-136](file://apps/iot-service/src/http.ts#L39-L136)
-- [apps/iot-service/src/device.repository.ts:1-321](file://apps/iot-service/src/device.repository.ts#L1-L321)
+- [apps/web/src/types/index.ts:1-20](file://apps/web/src/types/index.ts#L1-L20)
+- [apps/web/src/utils/request.ts:30-56](file://apps/web/src/utils/request.ts#L30-L56)
+- [apps/gateway-service/src/http.ts:52-55](file://apps/gateway-service/src/http.ts#L52-L55)
+- [apps/auth-service/src/http.ts:44-45](file://apps/auth-service/src/http.ts#L44-L45)
+- [apps/auth-service/src/http.ts:104-145](file://apps/auth-service/src/http.ts#L104-L145)
+- [apps/web/src/api/index.ts:283-334](file://apps/web/src/api/index.ts#L283-L334)
 
-### 现场协议目录API
-- **获取现场接入目录**：/api/v1/devices/field-access GET
-  - 响应：FieldAccessCatalogue，包含协议列表、默认协议、剖面配置和缺省值
-  - 协议列表：DEVICE_PROTOCOLS数组，每个协议包含value、label和requiresBinding标识
-  - 剖面配置：MODBUS_PROFILE_KEYS数组，每个剖面包含key、label、适用设备类型和计量配置
-  - 缺省值：MODBUS_TCP_DEFAULT_PORT、MODBUS_DEFAULT_UNIT_ID、MODBUS_TCP_DEFAULT_TIMEOUT_MS
-- **协议适配逻辑**：
-  - HTTP协议：回调式接入，不需要绑定信息
-  - MODBUS_TCP协议：主动轮询接入，必须提供完整的绑定信息
-  - 协议切换时自动校验绑定信息的完整性
+### 类型安全与测试替身
+`apps/web/src/types/index.ts` 与后端 DTO 对齐，本轮补齐的分组如下：
 
-```mermaid
-flowchart TD
-FieldAccessRequest["获取现场接入目录"] --> GetProtocols["获取协议列表"]
-GetProtocols --> GetProfiles["获取剖面配置"]
-GetProfiles --> GetDefaults["获取缺省值"]
-GetDefaults --> Combine["组合返回数据"]
-Combine --> Response["返回FieldAccessCatalogue"]
-```
+- **片区与几何**：`MapShapeKind/MapShapeMode/MapShapeActive/MapShapeTarget/MapShapeSaved` 描述一张图编辑态；片区实体 `PlotZone` 与汇总 `ZoneSummary`（含 `hull/centroid`）在 API 层定义
+- **管线属性与机型**：`InfraLineType`（含 `TELECOM`）、`MachineType`、`MapShapeTarget` 中的 `plotCode/widthM/speedLimitKmh/applicableMachines/enabled/isTemplate`，与 `InfraLine` 接口字段一一对应
+- **种植季与变更留痕**：`CropSeasonStatus`、`CropSeason`；`PlotChangeAction` 扩展 `TRANSFER`，配合 `PlotChangeLog`
+- **设备现场接入与 Modbus 绑定**：`DeviceQuery.protocol`、`DeviceModbusBinding`（`port/unitId/timeoutMs` 可省略，由服务端 `defaults` 补齐，避免前端与网关各按一份口径）、`DeviceFieldAccess`（`protocols.requiresBinding` 由服务端判定，前端不再认协议名；`profiles.applicableTypes` 限定可写线圈的执行类设备）
+- **录像留档与云台**：`ArchiveSource`、`ArchiveStatus`（`PENDING` 表示流媒体未接入的诚实状态）、`RecordingArchive`、`PtzAction`、`PtzStatus`、`PtzCommand`
+- **AI 事件七类**：`AiEventType = PEST | PERSON_INTRUSION | MACHINE_STATUS | FLOOD | LODGING | FIRE | SMOKE`，存量记录缺省视为 `PEST`；`VideoAiEvent` 带 `forwarded/forwardStatus/forwardMessage/retryCount` 支撑人工重试
+- **数据资产与字典**：`DataAssetCategory`（五类，与后端白名单同源）、`DataAsset`、`DataDictionaryEntry`
+- **备份记录**：`BackupPart`（含 `sha256/secrets`）、`BackupRecord`、`BackupRunResult`
+- **监控状态与规则**：`MonitorAlertKind`、`MonitorServiceStatus`、`MonitorRule`、`MonitorAlert`
+- **任务天气冲突与问答**：`TaskWeatherConflict`；`FarmTask.priority` 与 `FarmTaskQuery.archived`、`FarmTaskChangeLog`；`AskResult.mode`；`PredictionMetric/PredictionLevel/PredictionRecord`（`INSUFFICIENT_DATA` 表示无依据时不编预测值）
+- **遥测质量与长势**：`TelemetryHistoryPoint`、`TelemetryAlert`，API 层的 `TelemetryQualityFlag`、`TelemetryQualityLog`、`GrowthGrid/GrowthGridCell`、`CoveragePlan/CoverageLane`、`VariableRatePlan/VariableRateLane`
 
-**图示来源**
-- [apps/iot-service/src/http.ts:114-117](file://apps/iot-service/src/http.ts#L114-L117)
-- [apps/iot-service/src/device-binding.ts:130-145](file://apps/iot-service/src/device-binding.ts#L130-L145)
-
-**章节来源**
-- [apps/iot-service/src/http.ts:114-117](file://apps/iot-service/src/http.ts#L114-L117)
-- [apps/iot-service/src/device-binding.ts:130-145](file://apps/iot-service/src/device-binding.ts#L130-L145)
-
-### 设备绑定管理API
-- **结构化绑定数据**：ModbusBinding接口，包含host、port、unitId、profile、timeoutMs字段
-- **绑定校验与归一化**：
-  - normalizeBinding函数：根据协议类型决定是否需要绑定信息
-  - parseModbusBinding函数：校验绑定参数的完整性和合法性
-  - readModbusBinding函数：从数据库读取的绑定数据归一化处理
-- **设备更新时的绑定处理**：
-  - 协议不变时：保留原有绑定信息
-  - 协议改变时：清空旧绑定，要求提供新绑定
-  - 绑定为空时：转换为null表示解绑
-  - 绑定对象深拷贝：避免引用污染
-
-```mermaid
-flowchart TD
-UpdateDevice["设备更新请求"] --> CheckProtocol{"协议是否改变?"}
-CheckProtocol --> |否| KeepBinding["保留原绑定"]
-CheckProtocol --> |是| ClearBinding["清空旧绑定"]
-KeepBinding --> ValidateBinding["校验新绑定"]
-ClearBinding --> ValidateBinding
-ValidateBinding --> NormalizeBinding["归一化绑定数据"]
-NormalizeBinding --> SaveBinding["保存绑定信息"]
-SaveBinding --> UpdateComplete["更新完成"]
-```
-
-**图示来源**
-- [apps/iot-service/src/http.ts:162-169](file://apps/iot-service/src/http.ts#L162-L169)
-- [apps/iot-service/src/device-binding.ts:199-206](file://apps/iot-service/src/device-binding.ts#L199-L206)
-
-**章节来源**
-- [apps/iot-service/src/http.ts:162-169](file://apps/iot-service/src/http.ts#L162-L169)
-- [apps/iot-service/src/device-binding.ts:199-206](file://apps/iot-service/src/device-binding.ts#L199-L206)
-
-### Web API客户端扩展
-- **覆盖规划方法**：operationApi.planCoverage(data)，调用POST /operations/coverage-plan，返回覆盖规划方案
-- **覆盖规划历史方法**：operationApi.getCoveragePlans()，调用GET /operations/coverage-plans，返回最近20条记录
-- **现场接入目录方法**：iotApi.getFieldAccess()，调用GET /devices/field-access，返回协议目录配置
-- **合并预览方法**：plotApi.mergePreview(parcelCodes)，调用POST /plots/merge-preview，返回合并预演结果
-- **类型安全**：使用TypeScript接口确保参数和返回值类型正确
-- **数据格式**：支持完整的覆盖规划数据结构，包括作业带、路径、统计信息等
-
-```mermaid
-classDiagram
-class OperationApiClient {
-+planNavigation(data) : Promise~NavPlan~
-+getPathPlans() : Promise~NavPlan[]~
-+planCoverage(data) : Promise~CoveragePlan~
-+getCoveragePlans() : Promise~CoveragePlan[]~
-}
-class IotApiClient {
-+getFieldAccess() : Promise~DeviceFieldAccess~
-+createDevice(data) : Promise~Device~
-+updateDevice(id, data) : Promise~Device~
-}
-class PlotApiClient {
-+mergePreview(parcelCodes) : Promise~MergePreviewResult~
-+merge(data) : Promise~MergePlotsResult~
-}
-class CoverageRequest {
-+plotCode
-+boundary
-+implementWidthM
-+overlapM?
-+headingDeg?
-+speedKmh?
-+turnSpeedKmh?
-+start?
-+areaMu?
-}
-class CoveragePlan {
-+planId
-+plotCode
-+headingDeg
-+headingAuto
-+implementWidthM
-+overlapM
-+laneSpacingM
-+laneCount
-+turnCount
-+lanes[]
-+workDistanceM
-+transferDistanceM
-+totalDistanceM
-+durationMin
-+areaMu
-+coverageRatio
-+path
-+warnings[]
-}
-OperationApiClient --> CoverageRequest : "接收"
-OperationApiClient --> CoveragePlan : "返回"
-IotApiClient --> DeviceFieldAccess : "返回"
-PlotApiClient --> MergePreviewResult : "返回"
-```
-
-**图示来源**
-- [apps/web/src/api/index.ts:702-707](file://apps/web/src/api/index.ts#L702-L707)
-- [apps/web/src/api/index.ts:748-791](file://apps/web/src/api/index.ts#L748-L791)
-- [apps/web/src/api/index.ts:372-374](file://apps/web/src/api/index.ts#L372-L374)
-- [apps/web/src/api/index.ts:115-127](file://apps/web/src/api/index.ts#L115-L127)
-
-**章节来源**
-- [apps/web/src/api/index.ts:702-707](file://apps/web/src/api/index.ts#L702-L707)
-- [apps/web/src/api/index.ts:748-791](file://apps/web/src/api/index.ts#L748-L791)
-- [apps/web/src/api/index.ts:372-374](file://apps/web/src/api/index.ts#L372-L374)
-- [apps/web/src/api/index.ts:115-127](file://apps/web/src/api/index.ts#L115-L127)
-
-### 地块合并预览API
-- **合并预览接口**：/api/v1/plots/merge-preview POST
-  - 请求体：{ parcelCodes: string[] }，至少需要两个地块编码
-  - 响应：MergePreviewResult，包含源地块信息、面积计算、相邻性判定和连通分组
-  - 业务逻辑：预演合并但不实际执行，计算凸包面积、源面积合计、差额和连通分组
-- **预演结果字段**：
-  - sources：源地块数组，包含编码、名称和面积
-  - sourceAreaMu：源地块台账面积合计
-  - hullAreaMu：合并后凸包面积，与真实合并算法一致
-  - deltaMu：凸包比源面积和多出的亩数，即被圈进来的中间空地
-  - adjacent：所选地块是否连成一片
-  - groups：按相邻关系切出的连通分组
-  - toleranceM：容差距离（米）
-  - geom：预演边界，源地块顶点不足时为null
-
-```mermaid
-flowchart TD
-MergePreviewRequest["合并预览请求"] --> ValidateParcelCodes["验证地块编码数量"]
-ValidateParcelCodes --> CallService["调用service.previewMerge"]
-CallService --> CalculateGeometry["计算几何：相邻判定+凸包"]
-CalculateGeometry --> ComputeAreas["计算面积：源面积+凸包面积"]
-ComputeAreas --> DetermineAdjacency["判定相邻性"]
-DetermineAdjacency --> GroupConnected["分组连通区域"]
-GroupConnected --> ReturnPreview["返回预演结果"]
-```
-
-**图示来源**
-- [apps/plot-service/src/http.ts:616-625](file://apps/plot-service/src/http.ts#L616-L625)
-- [apps/plot-service/src/plot.service.ts:91-108](file://apps/plot-service/src/plot.service.ts#L91-L108)
-
-**章节来源**
-- [apps/plot-service/src/http.ts:616-625](file://apps/plot-service/src/http.ts#L616-L625)
-- [apps/plot-service/src/plot.service.ts:91-108](file://apps/plot-service/src/plot.service.ts#L91-L108)
-
-### 归档过滤系统
-- **归档过滤类型**：TaskArchiveFilter = 'NONE' | 'ONLY' | 'ALL'
-  - NONE：只查看册任务（默认行为）
-  - ONLY：只看已归档任务
-  - ALL：查看所有任务（在册和已归档）
-- **农事任务查询参数**：FarmTaskQuery.archived字段支持归档状态筛选
-- **服务端验证**：operation-service中验证归档过滤参数的合法性
-- **前端UI支持**：农事任务页面提供归档状态下拉选择框
-
-```mermaid
-flowchart TD
-TaskQuery["任务查询请求"] --> CheckArchived{"归档过滤参数"}
-CheckArchived --> |NONE| FilterActive["筛选在册任务"]
-CheckArchived --> |ONLY| FilterArchived["筛选已归档任务"]
-CheckArchived --> |ALL| FilterAll["筛选所有任务"]
-FilterActive --> Result["返回查询结果"]
-FilterArchived --> Result
-FilterAll --> Result
-```
-
-**图示来源**
-- [apps/operation-service/src/http.ts:77-78](file://apps/operation-service/src/http.ts#L77-L78)
-- [apps/operation-service/src/task.repository.ts:12](file://apps/operation-service/src/task.repository.ts#L12)
-- [apps/web/src/types/index.ts:317-318](file://apps/web/src/types/index.ts#L317-L318)
-
-**章节来源**
-- [apps/operation-service/src/http.ts:77-78](file://apps/operation-service/src/http.ts#L77-L78)
-- [apps/operation-service/src/task.repository.ts:12](file://apps/operation-service/src/task.repository.ts#L12)
-- [apps/web/src/types/index.ts:317-318](file://apps/web/src/types/index.ts#L317-L318)
-
-### 地块合并与拆分API
-- **合并接口**：/api/v1/plots/merge POST，支持多个地块合并为单个地块
-  - 请求体：{ parcelCodes: string[], parcelName?: string, plotType?: string, remark?: string }
-  - 响应：{ plot: Plot, sourceCodes: string[] }
-  - 业务逻辑：计算源地块顶点凸包作为新边界，自动计算面积，归档源地块
-- **拆分接口**：/api/v1/plots/split POST，支持将单个地块拆分为多个子地块
-  - 请求体：{ parcelCode: string, pieces: Array<{ parcelName: string; geom: GeoPolygon }>, keepSource?: boolean }
-  - 响应：{ plots: Plot[], sourceCode: string, sourceRemoved: boolean, pieceAreaSum: number }
-  - 业务逻辑：验证子地块几何有效性，可选保留或归档原地块
-
-```mermaid
-flowchart TD
-MergeSplit["合并/拆分API"] --> Merge["POST /plots/merge<br/>多地块合并"]
-MergeSplit --> Split["POST /plots/split<br/>单地块拆分"]
-Merge --> Validate["验证至少两个地块"]
-Validate --> Hull["计算凸包边界"]
-Hull --> Area["计算合并面积"]
-Area --> Archive["归档源地块"]
-Archive --> Result["返回合并结果"]
-Split --> ValidatePieces["验证子地块几何"]
-ValidatePieces --> CreatePlots["创建子地块"]
-CreatePlots --> SourceCheck{"保留原地块?"}
-SourceCheck --> |是| KeepSource["保留原地块"]
-SourceCheck --> |否| RemoveSource["归档原地块"]
-KeepSource --> SplitResult["返回拆分结果"]
-RemoveSource --> SplitResult
-```
-
-**图示来源**
-- [apps/plot-service/src/http.ts:616-680](file://apps/plot-service/src/http.ts#L616-L680)
-- [apps/plot-service/src/plot.service.ts:276-411](file://apps/plot-service/src/plot.service.ts#L276-L411)
-
-**章节来源**
-- [apps/plot-service/src/http.ts:616-680](file://apps/plot-service/src/http.ts#L616-L680)
-- [apps/plot-service/src/plot.service.ts:276-411](file://apps/plot-service/src/plot.service.ts#L276-L411)
-
-### 片区管理API
-- 片区列表：/api/v1/zones GET，返回片区台账与统计信息
-- 地图视图：/api/v1/zones/map GET，额外返回凸包与中心点
-- 片区详情：/api/v1/zones/{zoneCode} GET，返回完整信息
-- 创建片区：/api/v1/zones POST，支持几何边界
-- 更新片区：/api/v1/zones/{zoneCode} PUT，支持部分更新
-- 删除片区：/api/v1/zones/{zoneCode} DELETE，软删除
-- 分配地块：/api/v1/zones/{zoneCode}/plots POST，直接修改地块归属
-- 移除地块：/api/v1/zones/{zoneCode}/plots/{parcelCode} DELETE
-
-```mermaid
-flowchart TD
-ZoneAPI["片区API"] --> List["GET /zones<br/>片区列表"]
-ZoneAPI --> Map["GET /zones/map<br/>地图视图"]
-ZoneAPI --> Detail["GET /zones/:code<br/>片区详情"]
-ZoneAPI --> Create["POST /zones<br/>创建片区"]
-ZoneAPI --> Update["PUT /zones/:code<br/>更新片区"]
-ZoneAPI --> Delete["DELETE /zones/:code<br/>删除片区"]
-ZoneAPI --> Assign["POST /zones/:code/plots<br/>分配地块"]
-ZoneAPI --> Remove["DELETE /zones/:code/plots/:parcelCode<br/>移除地块"]
-```
-
-**图示来源**
-- [apps/web/src/api/index.ts:149-181](file://apps/web/src/api/index.ts#L149-L181)
-- [apps/plot-service/src/http.ts:206-217](file://apps/plot-service/src/http.ts#L206-L217)
-
-**章节来源**
-- [apps/web/src/api/index.ts:149-181](file://apps/web/src/api/index.ts#L149-L181)
-- [apps/plot-service/src/zone.repository.ts:14-55](file://apps/plot-service/src/zone.repository.ts#L14-L55)
-
-### 基础设施管线API
-- 管线列表：/api/v1/plots/infra-lines GET，支持按类型筛选
-- 创建管线：/api/v1/plots/infra-lines POST，支持LineString几何，自动计算长度
-- 更新管线：/api/v1/plots/infra-lines/{lineCode} PUT，支持部分更新，几何变化时重新计算长度
-- 删除管线：/api/v1/plots/infra-lines/{lineCode} DELETE
-- 管线类型：IRRIGATION_PIPE（灌水管）、FERTILIZATION_PIPE（施肥管）、ELECTRIC_LINE（电力线）、ROAD（机耕道）、TELECOM（通信线）
-- 几何验证：确保LineString至少包含两个坐标点
-- 长度计算：根据几何坐标自动估算管线长度
-
-```mermaid
-classDiagram
-class InfraLineRepository {
-+listByTenant(tenantId) Promise~InfraLine[]~
-+findByCode(lineCode) Promise~InfraLine~
-+create(tx, record) Promise~InfraLine~
-+update(tx, lineCode, patch) Promise~InfraLine~
-+remove(tx, lineCode, deletedAt) Promise~boolean~
-}
-class InfraLine {
-+id
-+lineCode
-+lineName
-+lineType
-+geom
-+lengthM
-+createdAt
-}
-class GeoLineString {
-+type
-+coordinates
-+srid
-}
-InfraLineRepository --> InfraLine : "操作"
-InfraLine --> GeoLineString : "包含"
-```
-
-**图示来源**
-- [apps/plot-service/src/infra-line.repository.ts:41-46](file://apps/plot-service/src/infra-line.repository.ts#L41-L46)
-- [apps/plot-service/src/infra-line.repository.ts:18-30](file://apps/plot-service/src/infra-line.repository.ts#L18-L30)
-- [packages/contracts/src/dto/geo.dto.ts:19-27](file://packages/contracts/src/dto/geo.dto.ts#L19-L27)
-
-**章节来源**
-- [apps/web/src/api/index.ts:95-118](file://apps/web/src/api/index.ts#L95-L118)
-- [apps/plot-service/src/infra-line.repository.ts:18-46](file://apps/plot-service/src/infra-line.repository.ts#L18-L46)
-
-### 导航规划API
-- 路径规划：/api/v1/operations/path-plan POST，输入起点、站点和可选路网
-- 历史查询：/api/v1/operations/path-plans GET，返回最近20条规划记录
-- 算法实现：最近邻排序 + 2-opt优化，支持路网吸附和Dijkstra最短路径
-- 距离计算：经纬度坐标转换为米制距离，支持沿路距离估算
-
-```mermaid
-flowchart TD
-NavRequest["导航请求"] --> Validate["参数验证"]
-Validate --> Algorithm["路径优化算法"]
-Algorithm --> RoadCheck{"有路网?"}
-RoadCheck --> |是| RoadPath["沿路网计算"]
-RoadCheck --> |否| StraightPath["直线距离估算"]
-RoadPath --> Result["生成导航方案"]
-StraightPath --> Result
-Result --> History["保存历史记录"]
-```
-
-**图示来源**
-- [apps/operation-service/src/navigation.ts:318-382](file://apps/operation-service/src/navigation.ts#L318-L382)
-- [apps/operation-service/src/http.ts:52-53](file://apps/operation-service/src/http.ts#L52-L53)
-
-**章节来源**
-- [apps/web/src/api/index.ts:428-482](file://apps/web/src/api/index.ts#L428-L482)
-- [apps/operation-service/src/navigation.ts:16-56](file://apps/operation-service/src/navigation.ts#L16-L56)
-- [apps/operation-service/src/http.ts:52-53](file://apps/operation-service/src/http.ts#L52-L53)
-
-### 消息模板系统
-- 阈值越限告警：遥测数据超过阈值时生成ALERT级别消息
-- 虫情识别告警：根据虫害等级生成不同级别的消息（INFO/WARNING/CRITICAL）
-- 处方生成通知：决策系统生成的作业建议通知
-- 去重机制：按事件类型、地块、指标和时间维度进行消息去重
-- 级别过滤：支持INFO、WARNING、CRITICAL三级消息级别
-
-```mermaid
-flowchart TD
-Event["事件触发"] --> Template["消息模板匹配"]
-Template --> Threshold["阈值越限模板"]
-Template --> Pest["虫情识别模板"]
-Template --> Prescription["处方通知模板"]
-Threshold --> Draft["生成消息草稿"]
-Pest --> Draft
-Prescription --> Draft
-Draft --> Dedupe["去重键生成"]
-Dedupe --> Level["级别判定"]
-Level --> Output["输出消息"]
-```
-
-**图示来源**
-- [packages/contracts/src/messages/message-template.ts:88-153](file://packages/contracts/src/messages/message-template.ts#L88-L153)
-- [packages/contracts/src/messages/message-template.ts:180-195](file://packages/contracts/src/messages/message-template.ts#L180-L195)
-
-**章节来源**
-- [packages/contracts/src/messages/message-template.ts:1-196](file://packages/contracts/src/messages/message-template.ts#L1-L196)
-
-### 权限验证与身份透传
-- 服务侧权限守卫：基于环境变量AUTH_GUARD_MODE控制是否启用
-- 身份头透传：只透传x-user-id、x-permissions、x-tenant-id三个可信头
-- 路径级权限覆盖：支持按路径前缀覆盖默认的读写权限
-- 公开路径白名单：无需身份即可访问的路径（如登录、设备上报）
-- 会话路径白名单：仅需登录、不校验具体权限的路径（如个人信息、退出登录）
-- 权限解析：从x-permissions头解析权限列表并进行hasPermission检查
-
-```mermaid
-flowchart TD
-Request["接收请求"] --> CheckEnabled{"权限守卫启用?"}
-CheckEnabled --> |否| Allow["直接放行"]
-CheckEnabled --> |是| PublicCheck{"是否公开路径?"}
-PublicCheck --> |是| Allow
-PublicCheck --> |否| UserIdCheck{"是否有用户ID?"}
-UserIdCheck --> |否| Deny401["返回401未登录"]
-UserIdCheck --> |是| SessionCheck{"是否会话路径?"}
-SessionCheck --> |是| Allow
-SessionCheck --> |否| PermissionCheck{"权限是否足够?"}
-PermissionCheck --> |否| Deny403["返回403无权限"]
-PermissionCheck --> |是| Allow
-```
-
-**图示来源**
-- [packages/shared/src/authz.ts:66-80](file://packages/shared/src/authz.ts#L66-L80)
-
-**章节来源**
-- [packages/shared/src/authz.ts:1-81](file://packages/shared/src/authz.ts#L1-L81)
-
-### TypeScript编译配置与类型安全
-- **严格模式**：启用strict选项，确保代码质量
-- **空值检查**：noUncheckedIndexedAccess防止数组索引访问时的undefined
-- **精确可选属性**：exactOptionalPropertyTypes确保可选属性的精确类型
-- **未知捕获变量**：useUnknownInCatchVariables提升错误处理安全性
-- **跳过库检查**：skipLibCheck提升编译性能
-- **ES模块支持**：module和moduleResolution设置为NodeNext
-- **断言工具**：assertDefined函数提供安全的字段验证
-
-```mermaid
-flowchart TD
-TSConfig["TypeScript配置"] --> Strict["strict: true"]
-TSConfig --> NoUnchecked["noUncheckedIndexedAccess: true"]
-TSConfig --> ExactOpt["exactOptionalPropertyTypes: true"]
-TSConfig --> UnknownCatch["useUnknownInCatchVariables: true"]
-TSConfig --> SkipLib["skipLibCheck: true"]
-Strict --> TypeSafety["类型安全保障"]
-NoUnchecked --> SafeAccess["安全访问"]
-ExactOpt --> PreciseTypes["精确类型"]
-UnknownCatch --> SafeErrors["安全错误处理"]
-SkipLib --> FastCompile["快速编译"]
-```
-
-**图示来源**
-- [packages/tsconfig/base.json:4-21](file://packages/tsconfig/base.json#L4-L21)
-- [packages/shared/src/utils.ts:29-34](file://packages/shared/src/utils.ts#L29-L34)
-
-**章节来源**
-- [packages/tsconfig/base.json:1-24](file://packages/tsconfig/base.json#L1-L24)
-- [packages/shared/src/utils.ts:29-34](file://packages/shared/src/utils.ts#L29-L34)
-
-### 冒烟测试脚本与undefined字段处理
-- **控制指令回执链路**：验证设备回执、结单事件、档案/消息/处方执行回流
-- **undefined字段安全处理**：改进receiptText和receiptResult函数的undefined处理
-- **时间字段验证**：确保pendingMin和overdue字段的正确性和一致性
-- **幂等性保证**：重复操作不会产生副作用
-- **数据清理**：测试结束后自动清理临时数据
-
-```mermaid
-flowchart TD
-SmokeTest["冒烟测试"] --> CommandReceipt["控制指令回执"]
-CommandReceipt --> UndefinedCheck["undefined字段检查"]
-UndefinedCheck --> TimeValidation["时间字段验证"]
-TimeValidation --> Idempotency["幂等性验证"]
-Idempotency --> DataCleanup["数据清理"]
-```
-
-**图示来源**
-- [scripts/smoke-command-receipt.mjs:123-133](file://scripts/smoke-command-receipt.mjs#L123-L133)
-- [scripts/smoke-consumers.mjs:88-104](file://scripts/smoke-consumers.mjs#L88-L104)
-
-**章节来源**
-- [scripts/smoke-command-receipt.mjs:1-439](file://scripts/smoke-command-receipt.mjs#L1-L439)
-- [scripts/smoke-consumers.mjs:1-200](file://scripts/smoke-consumers.mjs#L1-L200)
-
-### 类型安全与Mock数据支持
-- 类型契约：ApiResponse、PageResult、领域模型与枚举在前端types中集中定义
-- 类型安全：Axios泛型T确保返回值类型正确
-- Mock建议：在测试或开发阶段，可使用本地JSON或内存数据模拟后端响应，保持与真实接口一致的响应结构
+**测试替身（Mock）**：视图测试通过 `view-harness.ts` 编译真实 SFC 并注入依赖桩，把 `@/utils/request` 的 `get/post/put/del` 替换为 `vi.fn()`，由测试决定每个端点的返回值，从而在不依赖后端的情况下断言参数映射与错误分支（例如批量删除的部分失败、409 提示回显）。`deferred()` 与 `flushView()` 用于控制异步时序。
 
 ```mermaid
 erDiagram
 API_RESPONSE {
-number|string code
+number_or_string code
 string message
 any data
+boolean success
+string requestId
 number timestamp
 }
 PAGE_RESULT {
@@ -771,554 +491,228 @@ array items
 number total
 number page
 number size
-number pages
 }
-DEVICE {
+PLOT {
 string id
-string deviceNo
+string parcelCode
 string name
-string type
-string status
-string plotCode
-string protocol
-object binding
-string lastSeenAt
-string createdAt
-string updatedAt
-}
-INFRA_LINE {
-string id
-string lineCode
-string lineName
-string lineType
-object geom
-number lengthM
-}
-NAV_PLAN {
-string planId
-array order
-number distanceM
-number durationMin
-array legs
-object polyline
-}
-MERGE_RESULT {
-object plot
-array sourceCodes
-}
-SPLIT_RESULT {
-array plots
-string sourceCode
-boolean sourceRemoved
-number pieceAreaSum
-}
-COVERAGE_PLAN {
-string planId
-string plotCode
-number headingDeg
-boolean headingAuto
-number implementWidthM
-number overlapM
-number laneSpacingM
-number laneCount
-number turnCount
-array lanes
-number workDistanceM
-number transferDistanceM
-number totalDistanceM
-number durationMin
+PlotType type
+PlotStatus status
 number areaMu
-number coverageRatio
-object path
-array warnings
+string zoneCode
+unknown geom
 }
-FIELD_ACCESS {
-array protocols
-string defaultProtocol
-array profiles
-object defaults
+CROP_SEASON {
+string seasonCode
+string plotCode
+string crop
+number seasonYear
+CropSeasonStatus status
 }
-MERGE_PREVIEW {
-array parcelCodes
-array sources
-number sourceAreaMu
-number hullAreaMu
-number deltaMu
-boolean adjacent
-array groups
-number toleranceM
-object geom
+PLOT_CHANGE_LOG {
+string parcelCode
+PlotChangeAction action
+string summary
+string actor
 }
-TASK_ARCHIVE_FILTER {
-string archived
+DEVICE_MODBUS_BINDING {
+string host
+number port
+number unitId
+string profile
 }
+RECORDING_ARCHIVE {
+string cameraId
+ArchiveSource source
+string eventAt
+ArchiveStatus status
+}
+PTZ_COMMAND {
+PtzAction action
+PtzStatus status
+}
+DATA_ASSET {
+string code
+DataAssetCategory category
+string sourceService
+}
+BACKUP_RECORD {
+string id
+string root
+BackupPart parts
+}
+MONITOR_SERVICE_STATUS {
+string target
+string status
+number consecutiveFailures
+}
+TELEMETRY_QUALITY_LOG {
+string metric
+number value
+flags TelemetryQualityFlag
+}
+PLOT ||--o{ CROP_SEASON : "按 plotCode 关联"
+PLOT ||--o{ PLOT_CHANGE_LOG : "按 parcelCode 留痕"
 ```
 
 **图示来源**
-- [apps/web/src/types/index.ts:1-313](file://apps/web/src/types/index.ts#L1-L313)
-- [apps/web/src/api/index.ts:125-146](file://apps/web/src/api/index.ts#L125-L146)
-- [apps/iot-service/src/device.repository.ts:31-44](file://apps/iot-service/src/device.repository.ts#L31-L44)
-- [apps/web/src/api/index.ts:771-791](file://apps/web/src/api/index.ts#L771-L791)
-- [apps/web/src/types/index.ts:246-258](file://apps/web/src/types/index.ts#L246-L258)
-- [apps/web/src/types/index.ts:317-318](file://apps/web/src/types/index.ts#L317-L318)
+- [apps/web/src/types/index.ts:1-20](file://apps/web/src/types/index.ts#L1-L20)
+- [apps/web/src/types/index.ts:133-181](file://apps/web/src/types/index.ts#L133-L181)
+- [apps/web/src/types/index.ts:240-268](file://apps/web/src/types/index.ts#L240-L268)
+- [apps/web/src/types/index.ts:441-479](file://apps/web/src/types/index.ts#L441-L479)
+- [apps/web/src/types/index.ts:543-651](file://apps/web/src/types/index.ts#L543-L651)
+- [apps/web/src/api/index.ts](file://apps/web/src/api/index.ts)
 
 **章节来源**
-- [apps/web/src/types/index.ts:1-313](file://apps/web/src/types/index.ts#L1-L313)
+- [apps/web/src/types/index.ts:1-699](file://apps/web/src/types/index.ts#L1-L699)
+- [apps/web/test/view-harness.ts:8-98](file://apps/web/test/view-harness.ts#L8-L98)
+- [apps/web/test/plot-season.spec.ts:22](file://apps/web/test/plot-season.spec.ts#L22)
 
 ## 依赖关系分析
-- 前端依赖Axios与Element Plus，统一封装请求与错误提示
-- 网关服务依赖Node原生http模块与环境变量配置
-- 认证服务依赖内存Map存储会话，简单但非持久化
-- IoT设备服务依赖设备仓储（内存或SQL实现）和权限验证
-- 业务服务依赖公共契约包定义响应信封与分页结构
-- **覆盖规划服务依赖几何计算库和数学算法**，用于牛耕式作业带计算
-- 公共契约包仅导出类型与枚举，不依赖能力包，便于前后端共享
-- 权限验证依赖合约包的权限解析函数
-- **设备绑定模块依赖协议常量配置**，提供统一的协议适配逻辑
-- **TypeScript编译配置**：所有服务继承统一的tsconfig基座，确保编译一致性
-- **冒烟测试脚本**：依赖PostgreSQL数据库和服务间HTTP通信
-
-**更新** 新增了合并预览服务和归档过滤系统的依赖关系。
+- 前端：页面依赖 API 分组模块与 `@/types`；API 层依赖请求层；请求层依赖 Axios 与 Element Plus（提示/确认框），并读取 `@/types` 的 `ApiResponse`
+- 用户态：`stores/index.ts` 依赖 `utils/permission.ts` 的 `cachedUserInfo/checkPermission`，路由守卫依赖同一模块，请求层直接读写 `localStorage`
+- 网关：`http.ts` 依赖 `node:http`/`node:stream` 与 `@agri/contracts` 的 `serializePermissions`，并把鉴权委托给 `authz.ts`；`authz.ts` 依赖 `@agri/contracts`（权限合并/判定）与 `@agri/shared`（常量时间比较），并通过内部接口回查 auth-service 与 platform-service
+- 认证服务：依赖 `@agri/contracts` 的 `ApiResponse/PageResult/mergePermissions` 与 `@agri/shared` 的 `authorizeRequest`，账号与会话分别经 `UserRepository`、`SessionRepository` 注入
+- 契约包：仅导出类型与权限工具，供前后端与服务间共享
 
 ```mermaid
 graph LR
-WEB["前端应用"] --> AXIOS["Axios"]
-WEB --> TYPES["前端类型定义"]
-GATEWAY["网关服务"] --> NODE_HTTP["node:http"]
-AUTH["认证服务"] --> MAP["内存会话Map"]
-IOT["IoT设备服务"] --> DEVICE_REPO["设备仓储"]
-IOT --> AUTHZ["权限验证"]
-IOT --> BINDING["设备绑定模块"]
-PLOT["地块服务"] --> CONTRACTS["公共契约包"]
-PLOT --> MERGE_PREVIEW["合并预览服务"]
-OPERATION["操作服务"] --> COVERAGE["覆盖规划算法"]
-OPERATION --> NAVIGATION["导航算法"]
-OPERATION --> ARCHIVE_FILTER["归档过滤系统"]
-CONTRACTS --> MESSAGES["消息模板"]
-TYPES --> CONTRACTS
-AUTHZ --> CONTRACTS
-BINDING --> PROTOCOLS["协议常量"]
-COVERAGE --> GEOMETRY["几何计算库"]
-SMOKE["冒烟测试"] --> DB["PostgreSQL"]
-SMOKE --> SERVICES["微服务HTTP"]
-TS_CONFIG["TypeScript配置"] --> ALL_SERVICES["所有服务"]
+WEB["views 页面"] --> APIL["api/index.ts"]
+APIL --> REQ["utils/request.ts"]
+REQ --> TYPES["types/index.ts"]
+APIL --> TYPES
+REQ --> AXIOS["axios"]
+REQ --> EP["element-plus"]
+ROUTER["router/index.ts"] --> PERM["utils/permission.ts"]
+STORE["stores/index.ts"] --> PERM
+ROUTER --> STORE
+GW["gateway http.ts"] --> AUTHZ["gateway authz.ts"]
+AUTHZ --> CONTRACTS["@agri/contracts"]
+AUTHZ --> SHARED["@agri/shared"]
+AUTHZ --> AUTHS["auth-service 内部接口"]
+AUTHZ --> PLATS["platform-service 内部接口"]
+AUTHS --> CONTRACTS
+AUTHS --> REPO["UserRepository / SessionRepository"]
 ```
 
 **图示来源**
-- [apps/web/src/utils/request.ts:1-11](file://apps/web/src/utils/request.ts#L1-L11)
-- [apps/gateway-service/src/http.ts:1-4](file://apps/gateway-service/src/http.ts#L1-L4)
-- [apps/auth-service/src/http.ts:6-8](file://apps/auth-service/src/http.ts#L6-L8)
-- [apps/iot-service/src/http.ts:1-8](file://apps/iot-service/src/http.ts#L1-L8)
-- [apps/iot-service/src/device-binding.ts:1-3](file://apps/iot-service/src/device-binding.ts#L1-L3)
-- [apps/plot-service/src/http.ts:4-7](file://apps/plot-service/src/http.ts#L4-L7)
-- [apps/plot-service/src/plot.service.ts:91-108](file://apps/plot-service/src/plot.service.ts#L91-L108)
-- [apps/operation-service/src/navigation.ts:1-3](file://apps/operation-service/src/navigation.ts#L1-L3)
-- [apps/operation-service/src/coverage.ts:1-3](file://apps/operation-service/src/coverage.ts#L1-L3)
-- [apps/operation-service/src/http.ts:77-78](file://apps/operation-service/src/http.ts#L77-L78)
-- [packages/contracts/src/index.ts:1-12](file://packages/contracts/src/index.ts#L1-L12)
-- [packages/shared/src/authz.ts:1-3](file://packages/shared/src/authz.ts#L1-L3)
-- [packages/tsconfig/base.json:1-24](file://packages/tsconfig/base.json#L1-L24)
-- [scripts/smoke-command-receipt.mjs:1-6](file://scripts/smoke-command-receipt.mjs#L1-L6)
+- [apps/web/src/api/index.ts:1-2](file://apps/web/src/api/index.ts#L1-L2)
+- [apps/web/src/utils/request.ts:1-3](file://apps/web/src/utils/request.ts#L1-L3)
+- [apps/web/src/router/index.ts:1-2](file://apps/web/src/router/index.ts#L1-L2)
+- [apps/gateway-service/src/http.ts:1-14](file://apps/gateway-service/src/http.ts#L1-L14)
+- [apps/gateway-service/src/authz.ts:1-13](file://apps/gateway-service/src/authz.ts#L1-L13)
+- [apps/auth-service/src/http.ts:1-11](file://apps/auth-service/src/http.ts#L1-L11)
 
 **章节来源**
-- [apps/web/src/utils/request.ts:1-11](file://apps/web/src/utils/request.ts#L1-L11)
-- [apps/gateway-service/src/http.ts:1-4](file://apps/gateway-service/src/http.ts#L1-L4)
-- [apps/auth-service/src/http.ts:6-8](file://apps/auth-service/src/http.ts#L6-L8)
-- [apps/iot-service/src/http.ts:1-8](file://apps/iot-service/src/http.ts#L1-L8)
-- [apps/iot-service/src/device-binding.ts:1-3](file://apps/iot-service/src/device-binding.ts#L1-L3)
-- [apps/plot-service/src/http.ts:4-7](file://apps/plot-service/src/http.ts#L4-L7)
-- [apps/plot-service/src/plot.service.ts:91-108](file://apps/plot-service/src/plot.service.ts#L91-L108)
-- [apps/operation-service/src/navigation.ts:1-3](file://apps/operation-service/src/navigation.ts#L1-L3)
-- [apps/operation-service/src/coverage.ts:1-3](file://apps/operation-service/src/coverage.ts#L1-L3)
-- [apps/operation-service/src/http.ts:77-78](file://apps/operation-service/src/http.ts#L77-L78)
-- [packages/contracts/src/index.ts:1-12](file://packages/contracts/src/index.ts#L1-L12)
-- [packages/shared/src/authz.ts:1-3](file://packages/shared/src/authz.ts#L1-L3)
-- [packages/tsconfig/base.json:1-24](file://packages/tsconfig/base.json#L1-L24)
+- [apps/web/src/api/index.ts:1-2](file://apps/web/src/api/index.ts#L1-L2)
+- [apps/gateway-service/src/authz.ts:1-13](file://apps/gateway-service/src/authz.ts#L1-L13)
+- [apps/auth-service/src/http.ts:1-26](file://apps/auth-service/src/http.ts#L1-L26)
 
 ## 性能与优化
-- 请求合并：可在Axios层引入轻量队列，将短时间内的重复请求合并，减少带宽与后端压力
-- 缓存机制：对只读接口（如地块统计、设备列表）增加浏览器缓存（ETag/Last-Modified）或内存缓存（按URL+参数键）
-- 懒加载：路由级与组件级按需加载，减少首屏体积；图表与地图组件按需初始化
-- 分页与限流：服务端分页上限200，前端合理设置size；对高频接口做防抖/节流
-- 连接复用：Axios默认复用TCP连接，避免频繁握手开销
-- 压缩传输：网关与服务端启用gzip/br压缩，降低带宽占用
-- 导航优化：使用最近邻+2-opt算法优化路径顺序，减少总行驶距离
-- 路网吸附：智能吸附站点到最近路网节点，提高路径精度
-- 设备查询优化：设备列表支持多维度筛选，减少前端过滤开销
-- 几何计算优化：管线长度自动计算，避免前端重复计算
-- **覆盖规划优化**：等距圆柱平面坐标转换，避免经纬度直接计算的精度损失；自动方向选择算法优化总里程；作业带间距自适应调整
-- **合并预览优化**：预演计算避免数据库写操作，仅进行几何计算和面积统计；前端缓存预演结果避免重复计算
-- **归档过滤优化**：服务端预过滤归档状态，减少前端数据量；支持增量加载已归档任务
-- **协议目录缓存**：现场接入目录可前端缓存，减少重复请求；协议配置变更时主动刷新
-- **绑定数据优化**：结构化绑定数据深拷贝避免引用污染；协议切换时批量处理绑定变更
-- **TypeScript编译优化**：skipLibCheck提升编译速度，isolatedModules支持并行编译
-- **测试优化**：冒烟测试使用独立端口和数据隔离，支持并发执行
+以下为代码中已实现的手段：
 
-**更新** 新增了合并预览优化和归档过滤优化的考虑。
+- **条件裁剪**：`cleanParams` 去掉空值参数，减少无效过滤条件与缓存穿透，也避免服务端把空串当有效值参与匹配
+- **批量端点代替多次请求**：`telemetryApi.getOverview` 一次拉齐最新读数、待处置告警、虫情记录与阈值规则，四情页面不再串行发四个请求；`zoneApi.getMap` 一次带回凸包与中心点
+- **并行与失败隔离**：`plotApi.batchDelete` 用 `Promise.allSettled` 并发删除并汇总 `succeededCodes/failedCodes`，避免逐个 await 拉长总耗时，也避免单点失败中断整批
+- **超时按调用点放宽**：备份/恢复传 `timeout: 300000`，普通请求仍受全局 15 秒保护，慢任务不会掩盖成"服务器无响应"
+- **二进制直返与流式转发**：拦截器对 `responseType: 'blob'` 提前返回；网关用 `Readable.fromWeb(...).pipe(response)` 流式透传并回写 `content-disposition` 等头，大备份包不在网关内存整包缓冲
+- **网关侧短时缓存**：会话缓存默认 5 秒、角色权限缓存默认 10 秒，同一用户在窗口期内的重复请求不再回查内部接口
+- **权限判定前移**：路由守卫按 `meta.permission` 直接进 `/403`，避免无权限页面先渲染再被接口拒绝，省掉一轮请求
+- **分页与上限**：列表统一 `page/size`（地块列表由 `pageSize` 映射为 `size`），账号分页把 `size` 上限钳制在 200
+- **懒加载**：路由组件全部使用 `() => import('...')` 动态导入，首屏只加载入口与登录/看板所需分片
+- **降级优于编造**：长势网格 `cells` 为空、录像留档 `PENDING`、预测 `INSUFFICIENT_DATA` 等状态由服务端给出，前端按状态显示等待而不是渲染假数据
 
-[本节为通用指导，不直接分析具体文件]
+**章节来源**
+- [apps/web/src/api/index.ts:22-31](file://apps/web/src/api/index.ts#L22-L31)
+- [apps/web/src/api/index.ts:108-119](file://apps/web/src/api/index.ts#L108-L119)
+- [apps/web/src/api/index.ts:480-497](file://apps/web/src/api/index.ts#L480-L497)
+- [apps/web/src/utils/request.ts:30-35](file://apps/web/src/utils/request.ts#L30-L35)
+- [apps/web/src/router/index.ts:7-40](file://apps/web/src/router/index.ts#L7-L40)
+- [apps/web/src/router/index.ts:255-269](file://apps/web/src/router/index.ts#L255-L269)
+- [apps/gateway-service/src/http.ts:97-109](file://apps/gateway-service/src/http.ts#L97-L109)
+- [apps/gateway-service/src/authz.ts:142-177](file://apps/gateway-service/src/authz.ts#L142-L177)
+- [apps/auth-service/src/http.ts:204](file://apps/auth-service/src/http.ts#L204)
 
 ## 故障排查指南
-- 未授权（401）：前端拦截器会提示并跳转登录；检查Authorization头是否正确注入，确认token未过期
-- 网络错误：无response或request为空时，提示"服务器无响应"；检查网关可达性与DNS解析
-- 参数错误（400）：检查请求体是否为JSON对象，字段类型是否符合类型定义
-- 资源不存在（404）：检查URL路径与前缀匹配，确认网关路由配置正确
-- 服务器内部错误（500）：查看服务日志，定位异常堆栈；必要时开启链路追踪ID（X-Request-Id）
-- 导航参数错误：检查start和stops坐标格式，确认站点数量不超过20个
-- 管线几何错误：验证LineString坐标数组格式，确保至少包含两个坐标点
-- 设备权限错误：检查device:read和device:control权限是否正确授予
-- 设备编号冲突：创建设备时deviceNo必须唯一，避免重复编号
-- 设备状态无效：设备状态只能是ONLINE或OFFLINE，类型必须是预定义的10种之一
-- **覆盖规划参数错误**：plotCode不能为空，boundary需为有效的Polygon几何，implementWidthM需在0~50米之间
-- **覆盖规划几何错误**：地块边界顶点不足3个，无法铺作业带；作业带间距不为正；按给定幅宽铺不出任何作业带
-- **覆盖规划算法错误**：作业带超过2000条上限；地块边界退化导致无法计算
-- **合并预览参数错误**：parcelCodes至少需要两个地块编码；地块编码必须存在
-- **合并预览几何错误**：源地块边界顶点不足，无法生成合并边界；地块不相邻且无法形成连通分组
-- **归档过滤参数错误**：archived参数必须是NONE/ONLY/ALL之一
-- **协议目录错误**：检查field-access接口是否正常返回；确认协议配置是否完整
-- **绑定数据错误**：检查ModbusBinding字段完整性；确认协议与绑定匹配关系
-- **TypeScript编译错误**：检查strictNullChecks和noUncheckedIndexedAccess相关的类型安全问题
-- **undefined字段错误**：使用assertDefined函数进行字段验证，避免运行时undefined访问
-- **冒烟测试失败**：检查数据库连接、服务端口配置和依赖服务可用性
-
-**更新** 新增了合并预览错误和归档过滤错误的故障排查指导。
+| 现象 | 定位要点 |
+| --- | --- |
+| 401 未授权 | 请求层已清除 `token`/`userInfo`；只有本地原本存有 token 且不在 `/login` 时才跳登录页，因此登录失败只会显示服务端原因。检查 `Authorization` 是否注入、会话是否被 `removeByUser`（删号或改密后立即失效） |
+| 401 但接口看起来正常 | 网关按 `resolveRouteRule` 判定，`/api/v1/auth/refresh` 属会话路径；token 过期时刷新同样被拒，需要重新登录 |
+| 403 无权限执行该操作（需要 xxx） | 提示来自网关权限码判定或 `platform/backups`、`weather/sync-now` 等专项权限；在角色管理中补授权限（字典与资产为 `system:data`） |
+| 409 冲突 | 拦截器原样回显服务端 `message`：地块编码重复、片区下仍有地块、合并所选地块不相邻（按分组提示）、资产下仍挂字典条目、控制指令已下发无法远程取消、用户名已存在、内置管理员/当前登录用户不可删 |
+| 任务未执行或被联锁 | 作业联锁与排程冲突走 409；状态流转要求带当前 `version`，缺版本或版本过期会被拒绝 |
+| `GATEWAY-404 接口不存在` | 路径未命中任何前缀；注意 `dashboardApi` 的 `/dashboard/*` 不在默认路由表中，片区需走 `/api/v1/zones` |
+| `GATEWAY-502 下游服务不可用` | 目标服务未启动或环境变量地址错误；检查 `*_SERVICE_URL` |
+| "服务器无响应" | 有请求无响应，多为网关不可达、端口未映射或 DNS 解析失败；开发期确认 Vite 代理目标 8080 |
+| 备份/恢复被 15 秒中断 | 调用未传 `{ timeout: 300000 }`；确认走的是 `platformApi.runBackup/restoreBackup` 的第二个参数 |
+| 下载得到的不是文件 | 必须经 `request({ responseType: 'blob' })`；若走普通 `get` 会被当成信封解析而失败。响应头由网关透传，检查 `content-disposition` |
+| 地块列表筛选不生效 | 检查是否绕过 `plotApi.getList` 直接发请求：页面字段需映射为 `plotType/plotStatus/size` |
+| 编辑后档案字段被清空 | 误用 `update`（空串按"清空"发送）；局部改动请用 `plotApi.patch` 且只传需要变更的键 |
+| 批量删除部分成功 | 读取 `batchDelete` 返回的 `failedCodes` 单独提示，已成功的 `succeededCodes` 不应被掩盖 |
+| 设备连不上 | `protocol/binding` 取值应来自 `/devices/field-access`，不要在前端硬编码端口、单元标识与剖面 |
 
 **章节来源**
-- [apps/web/src/utils/request.ts:37-86](file://apps/web/src/utils/request.ts#L37-L86)
-- [apps/gateway-service/src/http.ts:27-39](file://apps/gateway-service/src/http.ts#L27-L39)
-- [apps/plot-service/src/http.ts:100-103](file://apps/plot-service/src/http.ts#L100-L103)
-- [apps/plot-service/src/http.ts:616-625](file://apps/plot-service/src/http.ts#L616-L625)
-- [apps/operation-service/src/http.ts:77-78](file://apps/operation-service/src/http.ts#L77-L78)
-- [apps/iot-service/src/http.ts:72-76](file://apps/iot-service/src/http.ts#L72-L76)
-- [apps/operation-service/src/navigation.ts:400-447](file://apps/operation-service/src/navigation.ts#L400-L447)
-- [apps/operation-service/src/coverage.ts:266-356](file://apps/operation-service/src/coverage.ts#L266-L356)
-- [packages/shared/src/utils.ts:29-34](file://packages/shared/src/utils.ts#L29-L34)
-- [packages/tsconfig/base.json:4-21](file://packages/tsconfig/base.json#L4-L21)
+- [apps/web/src/utils/request.ts:30-92](file://apps/web/src/utils/request.ts#L30-L92)
+- [apps/web/src/api/index.ts:66-119](file://apps/web/src/api/index.ts#L66-L119)
+- [apps/web/src/api/index.ts:299-334](file://apps/web/src/api/index.ts#L299-L334)
+- [apps/web/src/api/index.ts:480-497](file://apps/web/src/api/index.ts#L480-L497)
+- [apps/gateway-service/src/http.ts:52-112](file://apps/gateway-service/src/http.ts#L52-L112)
+- [apps/gateway-service/src/authz.ts:81-108](file://apps/gateway-service/src/authz.ts#L81-L108)
+- [apps/auth-service/src/http.ts:232-254](file://apps/auth-service/src/http.ts#L232-L254)
 
 ## 结论
-本平台的API集成方案以Axios为中心，结合网关路由转发与统一响应信封，实现了清晰的请求封装、鉴权透传与错误处理。类型契约在前端与后端共享，保障类型安全。当前实现已覆盖认证、路由、分页、设备管理、片区管理、基础设施管线、导航规划、覆盖规划和消息模板等基本功能；**新增的合并预览API和归档过滤功能进一步增强了平台的业务能力，支持更精确的地块合并预演和任务归档状态管理**。后续可在此基础上扩展重试、缓存与性能优化策略，以满足更高并发与稳定性要求。
+API 集成当前形态是"页面 → 分组 API 层 → 请求层 → 网关 → 服务"的四段式：字段口径与响应归一化集中在 `apps/web/src/api/index.ts` 一次完成，信封解析、身份注入、Blob 放行与状态码提示集中在 `apps/web/src/utils/request.ts`，跨端类型集中在 `apps/web/src/types/index.ts`；网关承担鉴权、最长前缀路由、可信身份头注入与大文件流式转发，认证服务承担会话发放、滑动续期与权限合并。错误处理已把 409 的业务冲突原样呈现给操作者，长耗时调用通过单次配置放宽超时而不影响全局。请求层未提供通用自动重试（重试通过业务端点显式完成，如云台与 AI 事件的人工重试），性能优化以批量端点、参数清洗、并行调用、网关缓存与路由懒加载为主。
 
-**更新** 新增了合并预览API和归档过滤功能，进一步完善了智慧农业平台的数据管理能力。
+**章节来源**
+- [apps/web/src/api/index.ts](file://apps/web/src/api/index.ts)
+- [apps/web/src/utils/request.ts:1-116](file://apps/web/src/utils/request.ts#L1-L116)
+- [apps/gateway-service/src/http.ts:15-114](file://apps/gateway-service/src/http.ts#L15-L114)
+- [apps/auth-service/src/http.ts:13-254](file://apps/auth-service/src/http.ts#L13-L254)
 
-[本节为总结性内容，不直接分析具体文件]
-
-## 附录：API接口定义与类型契约
+## 附录：API 接口定义与类型契约
 
 ### 认证接口
-- POST /api/v1/auth/login
-  - 请求体：{ username, password }
-  - 响应：{ token, expiresIn, user }
-- GET /api/v1/auth/userinfo
-  - 头部：Authorization: Bearer <token>
-  - 响应：脱敏用户信息
-- POST /api/v1/auth/logout
-  - 头部：Authorization: Bearer <token>
-  - 响应：空数据
+- `POST /api/v1/auth/login` — 公开；请求体 `{ username, password, tenantId? }`；响应 `{ token, expiresIn, user }`；密码错误 401，账号停用 403
+- `POST /api/v1/auth/refresh` — 仅需登录；沿用同一 token 延长有效期；会话或账号失效返回 401
+- `GET /api/v1/auth/userinfo` — 仅需登录；响应含有效权限的脱敏账号
+- `POST /api/v1/auth/logout` — 仅需登录；删除当前会话，响应 `data` 为空
+- `GET /api/v1/auth/users` — 需 `system:user`；查询 `page/size/keyword/status`，`size` 上限 200
+- `POST /api/v1/auth/users` — 需 `system:user`；用户名与密码规则校验（400），重名 409，跨租户 403
+- `PUT /api/v1/auth/users/{id}` — 只覆盖传入字段；用户名不可改
+- `DELETE /api/v1/auth/users/{id}` — 内置管理员与当前登录用户返回 409；成功后回收其全部会话
+- `POST /api/v1/auth/users/{id}/password` — 新密码至少 6 位；成功后回收该账号全部会话
+- `POST /api/v1/internal/auth/session` — 内部接口，凭 `x-internal-token` 用 token 换取身份与角色（前端不直接调用）
 
 **章节来源**
-- [apps/auth-service/src/http.ts:14-20](file://apps/auth-service/src/http.ts#L14-L20)
+- [apps/auth-service/src/http.ts:154-254](file://apps/auth-service/src/http.ts#L154-L254)
+- [apps/web/src/api/index.ts:34-63](file://apps/web/src/api/index.ts#L34-L63)
 
-### 网关健康检查
-- GET /health
-  - 响应：{ code: "OK", data: { status: "ok", service: "gateway" }, timestamp }
-
-**章节来源**
-- [apps/gateway-service/src/http.ts:27-33](file://apps/gateway-service/src/http.ts#L27-L33)
-
-### IoT设备管理接口
-- GET /api/v1/devices
-  - 查询参数：page, size, keyword, type, status, plotCode
-  - 响应：PageResult<Device>
-- GET /api/v1/devices/{id}
-  - 响应：Device
-- POST /api/v1/devices
-  - 请求体：{ deviceNo, name, type, status, plotCode?, protocol?, binding? }
-  - 响应：Device
-- PUT /api/v1/devices/{id}
-  - 请求体：{ name?, type?, status?, plotCode?, protocol?, binding? }
-  - 响应：Device
-- DELETE /api/v1/devices/{id}
-  - 响应：空数据
-- POST /api/v1/devices/{id}/commands
-  - 请求体：{ type, parameters? }
-  - 响应：{ commandId, deviceId, status: "QUEUED", command }
-- **GET /api/v1/devices/field-access**
-  - 响应：FieldAccessCatalogue
-  - 说明：返回现场接入协议目录，包含协议列表、剖面配置和缺省值
-
-**更新** 新增了现场接入目录接口。
+### 网关入口
+- `GET /health` — `{ code: "OK", data: { status: "ok", service: "gateway" }, timestamp }`
+- 路由前缀 → 服务：`/auth`→3001、`/plots` 与 `/zones`→3002、`/devices`→3003、`/telemetry`→3004、`/weather`→3005、`/decision`→3006、`/farm-tasks` 与 `/operations`→3007、`/control`→3008、`/video`→3009、`/finance`→3010、`/trace`→3011、`/messages`→3012、`/files`→3013、`/platform`→3014
 
 **章节来源**
-- [apps/iot-service/src/http.ts:50-130](file://apps/iot-service/src/http.ts#L50-L130)
-- [apps/iot-service/src/http.ts:114-117](file://apps/iot-service/src/http.ts#L114-L117)
+- [apps/gateway-service/src/http.ts:24-65](file://apps/gateway-service/src/http.ts#L24-L65)
 
-### 现场协议目录接口
-- **GET /api/v1/devices/field-access**
-  - 响应：FieldAccessCatalogue
-  - 协议列表：Array<{ value: DeviceProtocol, label: string, requiresBinding: boolean }>
-  - 默认协议：DEFAULT_DEVICE_PROTOCOL
-  - 剖面配置：Array<{ key: string, label: string, applicableTypes: DeviceType[], meter: ModbusMeter | null }>
-  - 缺省值：{ port: MODBUS_TCP_DEFAULT_PORT, unitId: MODBUS_DEFAULT_UNIT_ID, timeoutMs: MODBUS_TCP_DEFAULT_TIMEOUT_MS }
-
-**更新** 新增现场协议目录接口定义。
+### 地块与片区接口（前端封装视角）
+- `GET /plots` — `page/size/keyword/plotType/plotStatus/currentCrop/zoneCode/...`（空值被清洗）
+- `GET /plots/{code}`、`POST /plots`、`PUT /plots/{code}`（整体表单 / 局部 patch 两种口径）、`DELETE /plots/{code}`
+- `POST /plots/{code}/transfer`、`POST /plots/merge-preview`、`POST /plots/merge`、`POST /plots/split`
+- `GET /plots/bounds`、`GET /plots/stats`
+- `GET|POST /plots/infra-lines`、`PUT|DELETE /plots/infra-lines/{lineCode}`、`POST /plots/infra-lines/from-template`
+- `GET|POST /plots/seasons`、`PUT|DELETE /plots/seasons/{seasonCode}`、`GET /plots/{code}/history`
+- `GET /zones`、`GET /zones/map`、`GET /zones/{zoneCode}`、`POST|PUT|DELETE /zones[/{zoneCode}]`、`POST /zones/{zoneCode}/plots`、`DELETE /zones/{zoneCode}/plots/{parcelCode}`
 
 **章节来源**
-- [apps/iot-service/src/http.ts:114-117](file://apps/iot-service/src/http.ts#L114-L117)
-- [apps/iot-service/src/device-binding.ts:130-145](file://apps/iot-service/src/device-binding.ts#L130-L145)
-
-### 设备绑定数据类型
-- **ModbusBinding**：结构化绑定数据接口
-  - host: string - 设备或现场网关的IPv4/IPv6地址或域名
-  - port: number - 端口号，默认502（Modbus TCP标准端口）
-  - unitId: number - 单元标识，范围0-255，默认1
-  - profile: string - 寄存器剖面key，如SWITCH_ONLY、WATER_M3、FERTILIZER_L
-  - timeoutMs: number - 单次事务超时，范围100-60000ms，默认30000ms
-- **DeviceFieldAccess**：现场接入目录接口
-  - protocols: Array<{ value: string, label: string, requiresBinding: boolean }>
-  - defaultProtocol: string
-  - profiles: Array<{ key: string, label: string, applicableTypes: string[], meter: object | null }>
-  - defaults: { port: number, unitId: number, timeoutMs: number }
-
-**更新** 新增设备绑定数据类型定义。
-
-**章节来源**
-- [apps/iot-service/src/device-binding.ts:155-162](file://apps/iot-service/src/device-binding.ts#L155-L162)
-- [apps/web/src/types/index.ts:246-258](file://apps/web/src/types/index.ts#L246-L258)
-
-### 覆盖规划接口
-- **POST /api/v1/operations/coverage-plan**
-  - 请求体：{ plotCode, boundary, implementWidthM, overlapM?, headingDeg?, speedKmh?, turnSpeedKmh?, start?, areaMu? }
-  - 响应：CoveragePlan
-  - 说明：全地块覆盖式作业规划，自动计算牛耕式作业带路径
-- **GET /api/v1/operations/coverage-plans**
-  - 响应：CoveragePlan[]
-  - 说明：返回最近20条覆盖方案记录，按租户隔离
-
-**更新** 新增覆盖规划接口。
-
-**章节来源**
-- [apps/operation-service/src/http.ts:134-141](file://apps/operation-service/src/http.ts#L134-L141)
-- [apps/operation-service/src/coverage.ts:266-356](file://apps/operation-service/src/coverage.ts#L266-L356)
-
-### 地块合并预览接口
-- **POST /api/v1/plots/merge-preview**
-  - 请求体：{ parcelCodes: string[] }
-  - 响应：MergePreviewResult
-  - 说明：预演地块合并，计算相邻判定、凸包面积和连通分组，不实际执行合并操作
-  - 关键字段：sources（源地块信息）、sourceAreaMu（源面积合计）、hullAreaMu（凸包面积）、deltaMu（面积差额）、adjacent（相邻性）、groups（连通分组）、toleranceM（容差）、geom（预演边界）
-
-**更新** 新增地块合并预览接口。
-
-**章节来源**
-- [apps/plot-service/src/http.ts:616-625](file://apps/plot-service/src/http.ts#L616-L625)
-- [apps/plot-service/src/plot.service.ts:91-108](file://apps/plot-service/src/plot.service.ts#L91-L108)
-
-### 地块合并与拆分接口
-- **POST /api/v1/plots/merge**
-  - 请求体：{ parcelCodes: string[], parcelName?: string, plotType?: string, remark?: string }
-  - 响应：{ plot: Plot, sourceCodes: string[] }
-  - 说明：合并多个地块为单个地块，自动计算凸包边界和面积，归档源地块
-- **POST /api/v1/plots/split**
-  - 请求体：{ parcelCode: string, pieces: Array<{ parcelName: string; geom: GeoPolygon }>, keepSource?: boolean }
-  - 响应：{ plots: Plot[], sourceCode: string, sourceRemoved: boolean, pieceAreaSum: number }
-  - 说明：将单个地块拆分为多个子地块，可选保留或归档原地块
-
-**更新** 新增地块合并与拆分接口。
-
-**章节来源**
-- [apps/plot-service/src/http.ts:616-680](file://apps/plot-service/src/http.ts#L616-L680)
-- [apps/plot-service/src/plot.service.ts:276-411](file://apps/plot-service/src/plot.service.ts#L276-L411)
-
-### 地块服务接口
-- GET /api/v1/plots/stats
-  - 响应：{ totalPlots, totalAreaMu, soilTypes[] }
-- GET /api/v1/plots/bounds
-  - 响应：[{ parcelCode, parcelName, areaMu, geom }]
-- GET /api/v1/plots
-  - 查询参数：page, size, keyword
-  - 响应：PageResult<PlotRecord>
-- GET /api/v1/plots/{parcelCode}
-  - 响应：PlotRecord
-- POST /api/v1/plots
-  - 请求体：RegisterPlotInput
-  - 响应：PlotRecord
-- PUT /api/v1/plots/{parcelCode}
-  - 请求体：PlotPatch
-  - 响应：PlotRecord
-- DELETE /api/v1/plots/{parcelCode}
-  - 响应：空数据
-
-**章节来源**
-- [apps/plot-service/src/http.ts:45-98](file://apps/plot-service/src/http.ts#L45-L98)
-
-### 片区管理接口
-- GET /api/v1/zones
-  - 响应：ZoneSummary[]（带地块数与面积汇总）
-- GET /api/v1/zones/map
-  - 响应：ZoneSummary[]（额外包含凸包与中心点）
-- GET /api/v1/zones/{zoneCode}
-  - 响应：ZoneSummary（完整信息）
-- POST /api/v1/zones
-  - 请求体：{ zoneCode?, zoneName, color?, description?, geom? }
-  - 响应：PlotZone
-- PUT /api/v1/zones/{zoneCode}
-  - 请求体：{ zoneName?, color?, description?, geom? }
-  - 响应：PlotZone
-- DELETE /api/v1/zones/{zoneCode}
-  - 响应：空数据
-- POST /api/v1/zones/{zoneCode}/plots
-  - 请求体：{ parcelCode }
-  - 响应：Plot
-- DELETE /api/v1/zones/{zoneCode}/plots/{parcelCode}
-  - 响应：Plot
-
-**更新** 新增片区管理相关接口。
-
-**章节来源**
-- [apps/web/src/api/index.ts:149-181](file://apps/web/src/api/index.ts#L149-L181)
-
-### 基础设施管线接口
-- GET /api/v1/plots/infra-lines
-  - 查询参数：lineType
-  - 响应：InfraLine[]
-- POST /api/v1/plots/infra-lines
-  - 请求体：{ lineName, lineType, geom, lineCode? }
-  - 响应：InfraLine
-- PUT /api/v1/plots/infra-lines/{lineCode}
-  - 请求体：{ lineName?, lineType?, geom?, lengthM? }
-  - 响应：InfraLine
-- DELETE /api/v1/plots/infra-lines/{lineCode}
-  - 响应：空数据
-
-**更新** 新增基础设施管线相关接口。
-
-**章节来源**
-- [apps/web/src/api/index.ts:95-118](file://apps/web/src/api/index.ts#L95-L118)
-
-### 导航规划接口
-- POST /api/v1/operations/path-plan
-  - 请求体：NavigationRequest
-  - 响应：NavPlan
-- GET /api/v1/operations/path-plans
-  - 响应：NavPlan[]
-
-**更新** 新增导航规划相关接口。
-
-**章节来源**
-- [apps/web/src/api/index.ts:428-482](file://apps/web/src/api/index.ts#L428-L482)
-
-### 农事任务归档过滤接口
-- **归档过滤类型**：TaskArchiveFilter = 'NONE' | 'ONLY' | 'ALL'
-  - NONE：只查看在册任务（默认）
-  - ONLY：只看已归档任务
-  - ALL：查看所有任务
-- **查询参数**：FarmTaskQuery.archived字段支持归档状态筛选
-- **服务端验证**：operation-service中验证归档过滤参数的合法性
-
-**更新** 新增农事任务归档过滤接口。
-
-**章节来源**
-- [apps/operation-service/src/http.ts:77-78](file://apps/operation-service/src/http.ts#L77-L78)
-- [apps/operation-service/src/task.repository.ts:12](file://apps/operation-service/src/task.repository.ts#L12)
-- [apps/web/src/types/index.ts:317-318](file://apps/web/src/types/index.ts#L317-L318)
+- [apps/web/src/api/index.ts:66-281](file://apps/web/src/api/index.ts#L66-L281)
 
 ### 通用类型
-- ApiResponse：code、message、data、traceId、timestamp
-- PageResult：items、total、page、size、pages
-- 领域模型：Plot、Device、FarmTask、UserInfo等
-
-**更新** 新增了ZoneSummary、InfraLine、NavPlan、CoveragePlan、MergePreviewResult等相关类型。
-
-**章节来源**
-- [apps/web/src/types/index.ts:1-313](file://apps/web/src/types/index.ts#L1-L313)
-- [packages/contracts/src/index.ts:1-12](file://packages/contracts/src/index.ts#L1-L12)
-- [apps/web/src/api/index.ts:125-146](file://apps/web/src/api/index.ts#L125-L146)
-- [apps/web/src/api/index.ts:110-118](file://apps/web/src/api/index.ts#L110-L118)
-- [apps/web/src/api/index.ts:428-482](file://apps/web/src/api/index.ts#L428-L482)
-- [apps/web/src/api/index.ts:748-791](file://apps/web/src/api/index.ts#L748-L791)
-- [apps/web/src/api/index.ts:115-127](file://apps/web/src/api/index.ts#L115-L127)
-
-### Geo几何类型
-- Coordinate：经纬度坐标对象
-- GeoPolygon：多边形几何，支持带内环的多边形
-- GeoLineString：线状几何，用于管线和道路
-
-**更新** 扩展了Geo几何类型定义。
+- `ApiResponse<T>`：`code`、`message`、`data`、`success?`、`requestId?`、`timestamp`
+- `PageResult<T>`：`items`、`total`、`page`、`size`，兼容 `list?`、`pageSize?`
+- 领域模型：`Plot`、`PlotQuery`、`PlotForm`、`CropSeason`、`PlotChangeLog`、`Device`、`DeviceFieldAccess`、`DeviceModbusBinding`、`FarmTask`、`FarmTaskQuery`、`FarmTaskChangeLog`、`RecordingArchive`、`PtzCommand`、`VideoAiEvent`、`MessagePreference`、`SystemUser`、`PlatformRole`、`DataAsset`、`DataDictionaryEntry`、`BackupRecord`、`MonitorServiceStatus`、`MonitorRule`、`MonitorAlert`、`TaskWeatherConflict`、`PredictionRecord`、`PermissionGroup`、`DashboardStats`
+- API 层派生类型：`InfraLine`、`GeoPolygon`、`GeoLineString`、`PlotZone`、`ZoneSummary`、`GrowthGrid`、`TelemetryQualityLog`、`TelemetryRule`、`PestEvent`、`DisasterRecord`、`NavPlan`、`CoveragePlan`、`VariableRatePlan`、`ControlAuthorization`、`IrrigationPlan`、`AskResult`、`KnowledgeEntry`、`FinanceQuery`、`FinanceReport`、`TraceRecord`、`MessageQuery`
 
 **章节来源**
-- [packages/contracts/src/dto/geo.dto.ts:1-27](file://packages/contracts/src/dto/geo.dto.ts#L1-L27)
-
-### 消息模板类型
-- MessageType：消息类型（ALERT/NOTICE）
-- MessageLevel：消息级别（INFO/WARNING/CRITICAL）
-- MessageDraft：消息草稿对象
-- MessageTemplate：消息模板接口
-
-**更新** 新增了消息模板相关类型定义。
-
-**章节来源**
-- [packages/contracts/src/messages/message-template.ts:16-81](file://packages/contracts/src/messages/message-template.ts#L16-L81)
-
-### 设备类型枚举
-- DEVICE_TYPES：WEATHER_STATION、SOIL_SENSOR、INTEGRATED_STATION、REMOTE_SENSE、INSECT_LAMP、FERTILIZER_VALVE、IRRIGATION_VALVE、IRRIGATION_PUMP、AGRICULTURAL_DRONE、AUTO_TRACTOR
-- DEVICE_STATUSES：ONLINE、OFFLINE
-
-**更新** 新增设备类型枚举定义。
-
-**章节来源**
-- [apps/iot-service/src/device.repository.ts:12-29](file://apps/iot-service/src/device.repository.ts#L12-L29)
-
-### 地块合并拆分类型
-- MergePlotsInput：合并入参，包含源地块编码数组和可选的档案字段
-- MergePlotsResult：合并结果，包含新地块记录和源地块编码数组
-- SplitPlotPiece：拆分子地块定义，包含名称和几何边界
-- SplitPlotInput：拆分入参，包含源地块编码和子地块数组
-- SplitPlotResult：拆分结果，包含子地块数组、源地块信息和总面积
-
-**更新** 新增地块合并与拆分相关类型定义。
-
-**章节来源**
-- [apps/plot-service/src/plot.service.ts:55-99](file://apps/plot-service/src/plot.service.ts#L55-L99)
-
-### 覆盖规划类型
-- CoverageRequest：覆盖规划请求参数，包含地块编码、边界几何、农具幅宽、重叠距离、作业方向、速度等
-- CoveragePlan：覆盖规划结果，包含计划ID、作业方向、作业带信息、距离统计、覆盖率、连续路径等
-- CoverageLane：作业带定义，包含序号、段落号、坐标点和长度
-- CoveragePoint：坐标点定义，包含经度和纬度
-
-**更新** 新增覆盖规划相关类型定义。
-
-**章节来源**
-- [apps/operation-service/src/coverage.ts:24-82](file://apps/operation-service/src/coverage.ts#L24-L82)
-- [apps/web/src/api/index.ts:748-791](file://apps/web/src/api/index.ts#L748-L791)
-
-### 合并预览类型
-- MergePreviewResult：合并预演结果，包含源地块信息、面积计算、相邻性判定和连通分组
-- MergePreviewSource：源地块信息，包含编码、名称和面积
-- MergePreviewInput：合并预演输入，包含地块编码数组
-
-**更新** 新增合并预览相关类型定义。
-
-**章节来源**
-- [apps/plot-service/src/plot.service.ts:91-108](file://apps/plot-service/src/plot.service.ts#L91-L108)
-- [apps/web/src/api/index.ts:115-127](file://apps/web/src/api/index.ts#L115-L127)
-
-### 归档过滤类型
-- TaskArchiveFilter：归档过滤类型，包含NONE、ONLY、ALL三种状态
-- FarmTaskQuery：农事任务查询参数，包含archived字段支持归档状态筛选
-
-**更新** 新增归档过滤相关类型定义。
-
-**章节来源**
-- [apps/operation-service/src/task.repository.ts:12](file://apps/operation-service/src/task.repository.ts#L12)
-- [apps/web/src/types/index.ts:317-318](file://apps/web/src/types/index.ts#L317-L318)
-
-### TypeScript编译配置类型
-- BaseConfig：基础编译配置，包含target、lib、module等核心选项
-- StrictOptions：严格模式选项，包含strict、noUncheckedIndexedAccess等
-- ModuleOptions：模块解析选项，包含moduleResolution、esModuleInterop等
-
-**更新** 新增TypeScript编译配置相关类型定义。
-
-**章节来源**
-- [packages/tsconfig/base.json:1-24](file://packages/tsconfig/base.json#L1-L24)
+- [apps/web/src/types/index.ts:1-699](file://apps/web/src/types/index.ts#L1-L699)
+- [apps/web/src/api/index.ts](file://apps/web/src/api/index.ts)
+- [packages/contracts/src/index.ts](file://packages/contracts/src/index.ts)
