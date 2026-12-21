@@ -28,14 +28,16 @@ import { toast } from './api'
 const route = useRoute()
 const router = useRouter()
 
-/** 页签按权限过滤：与桌面端菜单 checkPermission 同口径 */
+/** 页签按权限过滤：与桌面端菜单 checkPermission 同口径；「更多」常驻，内部模块再按权限过滤 */
 const tabs = [
   { path: '/cockpit', label: '驾驶舱', icon: '📊', perm: 'plot:read' },
   { path: '/patrol', label: '巡田', icon: '🌾', perm: 'trace:read' },
-  { path: '/tasks', label: '任务回执', icon: '✅', perm: 'operation:read' }
+  { path: '/tasks', label: '任务回执', icon: '✅', perm: 'operation:read' },
+  { path: '/devices', label: '设备', icon: '📡', perm: 'device:read' },
+  { path: '/more', label: '更多', icon: '☰', perm: '' }
 ]
-const visibleTabs = computed(() => tabs.filter((tab) => hasPerm(tab.perm)))
-const pageTitle = computed(() => tabs.find((tab) => tab.path === route.path)?.label ?? '无人农场')
+const visibleTabs = computed(() => tabs.filter((tab) => !tab.perm || hasPerm(tab.perm)))
+const pageTitle = computed(() => tabs.find((tab) => tab.path === route.path)?.label ?? (route.meta.title as string | undefined) ?? '无人农场')
 
 function onLogout() {
   logout()

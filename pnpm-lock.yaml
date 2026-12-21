@@ -386,6 +386,9 @@ importers:
 
   apps/mobile:
     dependencies:
+      hls.js:
+        specifier: ^1.7.4
+        version: 1.7.4
       leaflet:
         specifier: 1.9.4
         version: 1.9.4

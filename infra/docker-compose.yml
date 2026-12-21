@@ -184,6 +184,8 @@ services:
     build:
       context: ..
       target: edge
+      args:
+        VITE_TIANDITU_KEY: ${VITE_TIANDITU_KEY:-}
     image: agri-platform-edge:local
     profiles: ["app"]
     ports:

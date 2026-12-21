@@ -22,18 +22,18 @@
         巡田记录（{{ total }}）
         <button v-if="canWrite" class="m-btn m-btn--small" @click="openForm">巡田登记</button>
       </div>
-      <div v-if="loading" class="m-loading">加载中…</div>
+      <div v-if="loading && !records.length" class="m-loading">加载中…</div>
       <div v-else-if="!records.length" class="m-empty">暂无巡田记录</div>
       <div v-for="record in records" :key="record.id" class="m-item">
         <div class="m-item__head">
           <span class="m-tag m-tag--green">{{ TRACE_EVENT_LABELS[record.event] ?? record.event }}</span>
-          <span class="m-item__title">{{ record.plotCode }}</span>
+          <span class="m-item__title">{{ plotLabel(record.plotCode) }}</span>
         </div>
         <div class="m-item__detail">{{ record.detail }}</div>
-        <div class="m-item__meta">{{ record.operator }} · {{ shortTime(record.createdAt) }} · {{ record.traceCode }}</div>
+        <div class="m-item__meta">{{ record.plotCode }} · {{ record.operator }} · {{ shortTime(record.createdAt) }} · {{ record.traceCode }}</div>
       </div>
       <div v-if="page < pages" style="text-align: center; padding-top: 10px">
-        <button class="m-btn m-btn--ghost m-btn--small" :disabled="loading" @click="loadMore">加载更多</button>
+        <button class="m-btn m-btn--ghost m-btn--small" :disabled="loading" @click="loadMore">{{ loading ? '加载中…' : '加载更多' }}</button>
       </div>
     </div>
 
@@ -71,7 +71,7 @@
 </template>
 
 <script setup lang="ts">
-import { onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref } from 'vue'
 import { api, shortTime, showToast } from '../api'
 import { hasPerm, session } from '../auth'
 import { MANUAL_TRACE_EVENTS, TRACE_EVENT_LABELS } from '../labels'
@@ -85,11 +85,16 @@ const pages = ref(1)
 const loading = ref(false)
 const filterPlot = ref('')
 const filterEvent = ref('')
+const plotByCode = computed(() => new Map(plots.value.map((plot) => [plot.parcelCode, plot])))
 
 const canWrite = hasPerm('trace:write')
 const formVisible = ref(false)
 const busy = ref(false)
 const form = reactive({ plotCode: '', event: MANUAL_TRACE_EVENTS[0] ?? 'FARM_OPERATION', detail: '' })
+
+function plotLabel(code: string): string {
+  return plotByCode.value.get(code)?.parcelName ?? code
+}
 
 async function load(): Promise<void> {
   loading.value = true
