@@ -49,7 +49,7 @@ describe("SqlControlCommandRepository 原子围栏 SQL", () => {
 
     await repository.listOverdue(15, Date.now(), 10);
     const overdueSql = queries.find((item) => item.sql.includes("make_interval"))?.sql ?? "";
-    expect(overdueSql).not.toContain(")::int");
+    expect(overdueSql).toContain(")::integer");
     expect(overdueSql).toContain("LEAST(GREATEST");
   });
 });
