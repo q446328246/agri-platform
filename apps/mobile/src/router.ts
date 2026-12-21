@@ -30,6 +30,7 @@ const router = createRouter({
     { path: '/zones', component: () => import('./views/Zone.vue'), meta: { title: '片区管理' } },
     { path: '/seasons', component: () => import('./views/Season.vue'), meta: { title: '种植季档案' } },
     { path: '/navigation', component: () => import('./views/Navigation.vue'), meta: { title: '田间导航' } },
+    { path: '/trace', component: () => import('./views/Trace.vue'), meta: { title: '生产溯源' } },
     { path: '/system', component: () => import('./views/System.vue'), meta: { title: '系统管理' } },
     { path: '/:pathMatch(.*)*', redirect: '/cockpit' }
   ]

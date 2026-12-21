@@ -57,6 +57,7 @@ const MODULES: ModuleEntry[] = [
   { path: '/predictions', label: '预测预警', icon: '📈', perm: 'decision:read' },
   { path: '/prescriptions', label: '处方台账', icon: '🧾', perm: 'decision:read' },
   { path: '/finance', label: '投入产出', icon: '💰', perm: 'finance:read' },
+  { path: '/trace', label: '生产溯源', icon: '🏷️', perm: 'trace:read' },
   { path: '/system?tab=user', label: '用户管理', icon: '👤', perm: 'system:user' },
   { path: '/system?tab=role', label: '角色管理', icon: '🛡️', perm: 'system:role' },
   { path: '/system?tab=backup', label: '系统备份', icon: '💾', perm: 'system:backup' },

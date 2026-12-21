@@ -261,10 +261,11 @@ export const api = {
   createMessage: (data: { type: 'ALERT' | 'NOTICE'; title: string; content?: string; level?: 'INFO' | 'WARNING' | 'CRITICAL'; plotCode?: string }): Promise<MessageItem> =>
     post<MessageItem>('/messages', data),
 
-  // 生产溯源
-  traceRecords: (params?: { plotCode?: string; event?: string; page?: number; size?: number }): Promise<PageResult<TraceRecord>> =>
+  // 生产溯源（农事记录与溯源共用同一档案端点）
+  traceRecords: (params?: { plotCode?: string; event?: string; batchCode?: string; keyword?: string; from?: string; to?: string; page?: number; size?: number }): Promise<PageResult<TraceRecord>> =>
     get<PageResult<TraceRecord>>('/trace/records', { page: 1, size: 20, ...params }),
-  createTrace: (data: { plotCode: string; event: string; detail: string; operator: string }): Promise<TraceRecord> => post<TraceRecord>('/trace/records', data),
+  traceChain: (batchCode: string): Promise<TraceRecord[]> => get<TraceRecord[]>(`/trace/chain/${encodeURIComponent(batchCode)}`),
+  createTrace: (data: { plotCode: string; event: string; detail: string; operator: string; batchCode?: string }): Promise<TraceRecord> => post<TraceRecord>('/trace/records', data),
 
   // 田间导航
   pathPlan: (data: { start: NavStop; stops: NavStop[]; speedKmh?: number; returnToStart?: boolean }): Promise<NavPlan> =>
