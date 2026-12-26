@@ -66,7 +66,10 @@
     <div class="m-card">
       <div class="m-card__title">
         收支明细（{{ entries.length }}）
-        <button v-if="canWrite" class="m-btn m-btn--small" @click="openCreate">登记</button>
+        <span style="display: flex; gap: 6px">
+          <button class="m-btn m-btn--ghost m-btn--small" :disabled="!entries.length" @click="exportEntries">导出 CSV</button>
+          <button v-if="canWrite" class="m-btn m-btn--small" @click="openCreate">登记</button>
+        </span>
       </div>
       <div v-if="loading && !entries.length" class="m-loading">加载中…</div>
       <div v-else-if="!entries.length" class="m-empty">暂无收支记录</div>
@@ -192,6 +195,45 @@ function search(): void {
 function reset(): void {
   plotCode.value = ''
   void load()
+}
+
+function exportEntries(): void {
+  if (!entries.value.length) return
+  const headers = ['地块编码', '类型', '类别', '金额', '单位', '产季', '备注', '登记时间']
+  const rows = entries.value.map((entry) => [
+    entry.plotCode || '',
+    entry.kind === 'INPUT' ? '投入' : '产出',
+    entry.category,
+    String(entry.amount),
+    entry.unit,
+    entry.season,
+    entry.note || '',
+    formatDateTime(entry.createdAt)
+  ])
+  const escape = (value: string) => `"${value.replace(/"/g, '""')}"`
+  const csv = `\ufeff${[headers, ...rows].map((row) => row.map(escape).join(',')).join('\r\n')}`
+  const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' })
+  const url = URL.createObjectURL(blob)
+  const link = document.createElement('a')
+  link.href = url
+  link.download = `投入产出_${fileStamp()}.csv`
+  document.body.appendChild(link)
+  link.click()
+  document.body.removeChild(link)
+  URL.revokeObjectURL(url)
+}
+
+function formatDateTime(iso: string): string {
+  const at = new Date(iso)
+  if (Number.isNaN(at.getTime())) return iso
+  const pad = (value: number) => String(value).padStart(2, '0')
+  return `${at.getFullYear()}-${pad(at.getMonth() + 1)}-${pad(at.getDate())} ${pad(at.getHours())}:${pad(at.getMinutes())}:${pad(at.getSeconds())}`
+}
+
+function fileStamp(): string {
+  const at = new Date()
+  const pad = (value: number) => String(value).padStart(2, '0')
+  return `${at.getFullYear()}${pad(at.getMonth() + 1)}${pad(at.getDate())}_${pad(at.getHours())}${pad(at.getMinutes())}${pad(at.getSeconds())}`
 }
 
 function openCreate(): void {

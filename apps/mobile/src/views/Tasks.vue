@@ -9,7 +9,10 @@
     <div class="m-card">
       <div class="m-card__title">
         农事任务（{{ total }}）
-        <button class="m-link" :disabled="loading" @click="load">{{ loading ? '刷新中…' : '刷新' }}</button>
+        <span style="display: flex; gap: 12px">
+          <button v-if="canWrite" class="m-link" @click="openCreate">新建任务</button>
+          <button class="m-link" :disabled="loading" @click="load">{{ loading ? '刷新中…' : '刷新' }}</button>
+        </span>
       </div>
       <div v-if="loading && !tasks.length" class="m-loading">加载中…</div>
       <div v-else-if="!tasks.length" class="m-empty">暂无任务</div>
@@ -83,6 +86,27 @@
           {{ current.result.notes || '无备注' }}
         </div>
 
+        <div class="m-card__title" style="margin: 12px 0 4px">操作历史</div>
+        <div v-if="historyLoading" class="m-loading" style="padding: 4px 0">加载中…</div>
+        <div v-else-if="!history.length" class="m-empty" style="padding: 6px 0">暂无变更记录</div>
+        <div v-for="log in history" :key="log.id" class="m-item">
+          <div class="m-item__head">
+            <span class="m-tag m-tag--gray">{{ actionLabel(log.action) }}</span>
+            <span class="m-item__title">{{ log.summary }}</span>
+          </div>
+          <div class="m-item__meta">{{ log.actor }} · {{ shortTime(log.createdAt) }}</div>
+        </div>
+
+        <div v-if="canWrite" class="m-actions" style="margin-top: 10px">
+          <template v-if="!deleteConfirm">
+            <button class="m-btn m-btn--ghost m-btn--small" :disabled="busy" @click="deleteConfirm = true">删除任务（归档）</button>
+          </template>
+          <template v-else>
+            <button class="m-btn m-btn--ghost m-btn--small" :disabled="busy" @click="deleteConfirm = false">取消</button>
+            <button class="m-btn m-btn--danger m-btn--small" :disabled="busy" @click="archiveTask">{{ busy ? '删除中…' : '确认删除' }}</button>
+          </template>
+        </div>
+
         <div v-if="canWrite && (current.status === 'PENDING' || current.status === 'RUNNING')" class="m-actions">
           <template v-if="current.status === 'PENDING'">
             <button class="m-btn m-btn--danger" :disabled="busy" @click="changeStatus('CANCELLED')">取消任务</button>
@@ -100,6 +124,92 @@
         <p v-else-if="current.status === 'PENDING' || current.status === 'RUNNING'" class="m-muted" style="margin-top: 10px">当前账号无任务操作权限，仅可查看</p>
       </div>
     </div>
+
+    <div v-if="createVisible" class="m-sheet-mask" @click.self="closeCreate">
+      <div class="m-sheet">
+        <div class="m-sheet__title">
+          新建农事任务
+          <button class="m-sheet__close" @click="closeCreate">✕</button>
+        </div>
+        <div class="m-field">
+          <label class="m-field__label">任务名称（必填）</label>
+          <input v-model.trim="createForm.name" class="m-input" maxlength="100" placeholder="如 东区一号田灌溉" />
+        </div>
+        <div class="m-field">
+          <label class="m-field__label">地块（必填）</label>
+          <select v-if="canReadPlots && plots.length" v-model="createForm.plotCode" class="m-select">
+            <option value="" disabled>请选择地块</option>
+            <option v-for="plot in plots" :key="plot.parcelCode" :value="plot.parcelCode">{{ plot.parcelName }}（{{ plot.parcelCode }}）</option>
+          </select>
+          <input v-else v-model.trim="createForm.plotCode" class="m-input" placeholder="地块编码" />
+        </div>
+        <div style="display: flex; gap: 8px">
+          <div class="m-field" style="flex: 1">
+            <label class="m-field__label">任务类型</label>
+            <select v-model="createForm.type" class="m-select">
+              <option v-for="(label, code) in TASK_TYPE_LABELS" :key="code" :value="code">{{ label }}</option>
+            </select>
+          </div>
+          <div class="m-field" style="flex: 1">
+            <label class="m-field__label">优先级</label>
+            <select v-model="createForm.priority" class="m-select">
+              <option value="HIGH">高</option>
+              <option value="NORMAL">普通</option>
+              <option value="LOW">低</option>
+            </select>
+          </div>
+        </div>
+        <div style="display: flex; gap: 8px">
+          <div class="m-field" style="flex: 1">
+            <label class="m-field__label">计划开始</label>
+            <input v-model="createForm.scheduledAt" class="m-input" type="datetime-local" />
+          </div>
+          <div class="m-field" style="flex: 1">
+            <label class="m-field__label">计划结束</label>
+            <input v-model="createForm.scheduledEndAt" class="m-input" type="datetime-local" />
+          </div>
+        </div>
+        <div class="m-field">
+          <label class="m-field__label">负责人（选填）</label>
+          <input v-model.trim="createForm.assigneeName" class="m-input" maxlength="100" placeholder="选填" />
+        </div>
+        <div class="m-field">
+          <label class="m-field__label">执行设备（选填）</label>
+          <select v-if="devices.length" v-model="createForm.deviceId" class="m-select">
+            <option value="">不绑定设备</option>
+            <option v-for="device in devices" :key="device.id" :value="device.id">{{ device.name || device.deviceNo || device.id }}</option>
+          </select>
+          <input v-else v-model.trim="createForm.deviceId" class="m-input" placeholder="设备 ID（选填）" />
+        </div>
+
+        <div v-if="queuePending.length" class="m-detail-block" style="color: #b45309">
+          <div class="m-detail-block__title">设备已有在册任务</div>
+          <div v-for="item in queuePending" :key="item.id" class="m-detail-block__line">
+            「{{ item.name }}」（{{ item.status === 'RUNNING' ? '执行中' : '待执行' }}）
+          </div>
+          <p class="m-muted" style="margin-top: 4px">同设备任务将按队列顺序执行，确认仍要叠加排程？</p>
+        </div>
+
+        <div class="m-actions">
+          <button class="m-btn m-btn--ghost" @click="closeCreate">取消</button>
+          <button v-if="!queuePending.length" class="m-btn" :disabled="creating" @click="submitCreate">{{ creating ? '提交中…' : '创建任务' }}</button>
+          <button v-else class="m-btn" :disabled="creating" @click="doCreate">{{ creating ? '提交中…' : '确认叠加' }}</button>
+        </div>
+      </div>
+    </div>
+
+    <div v-if="issueVisible" class="m-sheet-mask" @click.self="issueVisible = false">
+      <div class="m-sheet">
+        <div class="m-sheet__title">
+          任务已创建，但存在排期/天气提示
+          <button class="m-sheet__close" @click="issueVisible = false">✕</button>
+        </div>
+        <div v-for="line in createdIssues" :key="line" class="m-detail-block" style="color: #b45309">{{ line }}</div>
+        <div class="m-actions">
+          <button class="m-btn" @click="issueVisible = false">知道了</button>
+        </div>
+      </div>
+    </div>
   </div>
 </template>
 
@@ -109,7 +219,7 @@ import { useRouter } from 'vue-router'
 import { api, shortTime, showToast } from '../api'
 import { hasPerm } from '../auth'
 import { TASK_STATUS_LABELS, TASK_TYPE_LABELS } from '../labels'
-import type { DeviceItem, FarmTask, PlotItem, TaskConflict, TaskStatus, TaskWeatherConflict } from '../types'
+import type { DeviceItem, FarmTask, PlotItem, TaskConflict, TaskHistoryItem, TaskStatus, TaskWeatherConflict } from '../types'
 
 const statusChips: Array<{ value: TaskStatus | ''; label: string }> = [
   { value: '', label: '全部' },
@@ -131,8 +241,28 @@ const detailLoading = ref(false)
 const conflicts = ref<TaskConflict[]>([])
 const weatherConflicts = ref<TaskWeatherConflict[]>([])
 const plots = ref<PlotItem[]>([])
+const devices = ref<DeviceItem[]>([])
 const deviceNames = ref<Record<string, string>>({})
 const receipt = reactive<{ outcome: 'success' | 'partial' | 'failed'; finishedAreaMu: number; notes: string }>({ outcome: 'success', finishedAreaMu: 0, notes: '' })
+const history = ref<TaskHistoryItem[]>([])
+const historyLoading = ref(false)
+const deleteConfirm = ref(false)
+
+const createVisible = ref(false)
+const creating = ref(false)
+const queuePending = ref<Array<{ id: string; name: string; status: TaskStatus }>>([])
+const issueVisible = ref(false)
+const createdIssues = ref<string[]>([])
+const createForm = reactive({
+  name: '',
+  plotCode: '',
+  type: 'IRRIGATION' as string,
+  priority: 'NORMAL' as string,
+  scheduledAt: '',
+  scheduledEndAt: '',
+  assigneeName: '',
+  deviceId: ''
+})
 
 const canWrite = hasPerm('operation:write')
 const canReadPlots = hasPerm('plot:read')
@@ -172,10 +302,11 @@ function deviceName(id: string): string {
 async function loadReference(): Promise<void> {
   const requests: Array<Promise<void>> = []
   if (canReadPlots) {
-    requests.push(api.plots().then((result) => { plots.value = result.items }).catch(() => undefined))
+    requests.push(api.plots({ size: 200 }).then((result) => { plots.value = result.items }).catch(() => undefined))
   }
   if (hasPerm('device:read')) {
     requests.push(api.devices().then((result) => {
+      devices.value = result.items
       deviceNames.value = Object.fromEntries(result.items.map((device: DeviceItem) => [device.id, device.name || device.deviceNo || device.id]))
     }).catch(() => undefined))
   }
@@ -208,10 +339,25 @@ function setStatus(value: TaskStatus | ''): void {
 function openDetail(task: FarmTask): void {
   current.value = task
   showReceipt.value = false
+  deleteConfirm.value = false
+  history.value = []
   receipt.outcome = 'success'
   receipt.finishedAreaMu = 0
   receipt.notes = ''
   void loadDetail(task)
+  void loadHistory(task.id)
+}
+
+async function loadHistory(id: string): Promise<void> {
+  historyLoading.value = true
+  try {
+    const result = await api.taskHistory(id)
+    if (current.value?.id === id) history.value = result
+  } catch {
+    if (current.value?.id === id) history.value = []
+  } finally {
+    if (current.value?.id === id) historyLoading.value = false
+  }
 }
 
 /** 仅待执行/进行中任务校验排期与天气；单项失败不打扰用户 */
@@ -239,6 +385,9 @@ function closeDetail(): void {
   conflicts.value = []
   weatherConflicts.value = []
   detailLoading.value = false
+  history.value = []
+  historyLoading.value = false
+  deleteConfirm.value = false
 }
 
 function viewPlot(): void {
@@ -287,6 +436,107 @@ async function submitReceipt(): Promise<void> {
     await load()
   } finally {
     busy.value = false
+  }
+}
+
+function actionLabel(action: string): string {
+  const map: Record<string, string> = { CREATE: '新建', TRANSITION: '状态流转', ARCHIVE: '归档' }
+  return map[action] ?? action
+}
+
+async function archiveTask(): Promise<void> {
+  if (!current.value) return
+  busy.value = true
+  try {
+    await api.deleteTask(current.value.id)
+    showToast('任务已归档删除', 'ok')
+    closeDetail()
+    await load()
+  } catch (error) {
+    showToast(error instanceof Error ? error.message : '删除失败', 'err')
+  } finally {
+    busy.value = false
+  }
+}
+
+function openCreate(): void {
+  Object.assign(createForm, {
+    name: '',
+    plotCode: '',
+    type: 'IRRIGATION',
+    priority: 'NORMAL',
+    scheduledAt: '',
+    scheduledEndAt: '',
+    assigneeName: '',
+    deviceId: ''
+  })
+  queuePending.value = []
+  createVisible.value = true
+}
+
+function closeCreate(): void {
+  if (creating.value) return
+  createVisible.value = false
+  queuePending.value = []
+}
+
+async function submitCreate(): Promise<void> {
+  const name = createForm.name.trim()
+  const plotCode = createForm.plotCode.trim()
+  if (!name || !plotCode) {
+    showToast('请填写任务名称和地块', 'err')
+    return
+  }
+  if (createForm.scheduledEndAt && (!createForm.scheduledAt || createForm.scheduledEndAt <= createForm.scheduledAt)) {
+    showToast('计划结束时间必须晚于开始时间', 'err')
+    return
+  }
+  const deviceId = createForm.deviceId.trim()
+  if (deviceId) {
+    try {
+      const queue = await api.taskQueue(deviceId)
+      queuePending.value = (queue.items ?? [])
+        .filter((item) => item.status === 'PENDING' || item.status === 'RUNNING')
+        .map((item) => ({ id: item.id, name: item.name, status: item.status }))
+      if (queuePending.value.length) return
+    } catch {
+      // 队列查询失败不阻断建档
+    }
+  }
+  await doCreate()
+}
+
+async function doCreate(): Promise<void> {
+  creating.value = true
+  try {
+    const deviceId = createForm.deviceId.trim()
+    const created = await api.createTask({
+      name: createForm.name.trim(),
+      plotCode: createForm.plotCode.trim(),
+      type: createForm.type,
+      priority: createForm.priority,
+      ...(createForm.scheduledAt ? { scheduledAt: new Date(createForm.scheduledAt).toISOString() } : {}),
+      ...(createForm.scheduledEndAt ? { scheduledEndAt: new Date(createForm.scheduledEndAt).toISOString() } : {}),
+      ...(createForm.assigneeName.trim() ? { assigneeName: createForm.assigneeName.trim() } : {}),
+      ...(deviceId ? { deviceId } : {})
+    })
+    createVisible.value = false
+    queuePending.value = []
+    await load()
+    const lines = [
+      ...(created.conflicts ?? []).map((item) => `「${item.task.name}」（${item.task.plotCode}${item.task.assigneeName ? ` · ${item.task.assigneeName}` : ''}${item.task.deviceId ? ` · ${item.task.deviceId}` : ''}）：${item.reasons.join('；')}`),
+      ...(created.weatherConflicts ?? []).map((item) => `${item.date} ${item.weather}：${item.reasons.join('；')}`)
+    ]
+    if (lines.length) {
+      createdIssues.value = lines
+      issueVisible.value = true
+    } else {
+      showToast('任务已创建', 'ok')
+    }
+  } catch (error) {
+    showToast(error instanceof Error ? error.message : '创建失败', 'err')
+  } finally {
+    creating.value = false
   }
 }
 

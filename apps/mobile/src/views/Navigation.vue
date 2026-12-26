@@ -1,7 +1,7 @@
 <template>
   <div class="m-page">
     <div class="m-chips">
-      <button v-for="tab in TABS" :key="tab.value" class="m-chip" :class="{ active: activeTab === tab.value }" @click="activeTab = tab.value">
+      <button v-for="tab in TABS" :key="tab.value" class="m-chip" :class="{ active: activeTab === tab.value }" @click="switchTab(tab.value)">
         {{ tab.label }}
       </button>
     </div>
@@ -88,7 +88,7 @@
       </div>
     </template>
 
-    <template v-else>
+    <template v-else-if="activeTab === 'coverage'">
       <div class="m-card">
         <div class="m-card__title">覆盖规划（无人农机作业路径）</div>
         <div class="m-field">
@@ -108,6 +108,45 @@
             <input v-model.number="overlapM" class="m-input" type="number" min="0" max="10" step="0.1" />
           </div>
         </div>
+        <label class="m-check" style="margin-bottom: 6px">
+          <input v-model="variableRate" type="checkbox" />
+          变量速率作业（按长势网格逐带定点播量/施肥量）
+        </label>
+        <template v-if="variableRate">
+          <div style="display: flex; gap: 8px">
+            <div class="m-field" style="flex: 1">
+              <label class="m-field__label">作业类型</label>
+              <select v-model="variableOperation" class="m-select">
+                <option value="SEEDING">播种</option>
+                <option value="FERTILIZATION">施肥</option>
+              </select>
+            </div>
+            <div class="m-field" style="flex: 1">
+              <label class="m-field__label">长势指标</label>
+              <select v-model="variableMetric" class="m-select">
+                <option v-for="(label, code) in VARIABLE_METRIC_LABELS" :key="code" :value="code">{{ label }}</option>
+              </select>
+            </div>
+          </div>
+          <div style="display: flex; gap: 8px">
+            <div class="m-field" style="flex: 1">
+              <label class="m-field__label">基础速率（kg/亩）</label>
+              <input v-model.number="baseRateKgMu" class="m-input" type="number" min="0" step="0.5" />
+            </div>
+            <div class="m-field" style="flex: 1">
+              <label class="m-field__label">最低（kg/亩）</label>
+              <input v-model.number="minRateKgMu" class="m-input" type="number" min="0" step="0.5" />
+            </div>
+            <div class="m-field" style="flex: 1">
+              <label class="m-field__label">最高（kg/亩）</label>
+              <input v-model.number="maxRateKgMu" class="m-input" type="number" min="0" step="0.5" />
+            </div>
+          </div>
+          <label class="m-check">
+            <input v-model="invertRate" type="checkbox" />
+            长势低的地块反而多施（invert）
+          </label>
+        </template>
         <div style="display: flex; gap: 8px">
           <div class="m-field" style="flex: 1">
             <label class="m-field__label">方向（°，选填）</label>
@@ -119,8 +158,28 @@
           </div>
         </div>
         <button class="m-btn m-btn--block" :disabled="coverageLoading || !canWrite" @click="runCoveragePlan">
-          {{ coverageLoading ? '规划中…' : canWrite ? '生成覆盖路径' : '无作业写权限' }}
+          {{ coverageLoading ? '规划中…' : canWrite ? (variableRate ? '生成变量作业方案' : '生成覆盖路径') : '无作业写权限' }}
         </button>
+      </div>
+
+      <div v-if="variableResult" class="m-card">
+        <div class="m-card__title">变量作业方案（{{ VARIABLE_OPERATION_LABELS[variableResult.operationType] }} · {{ variableMetricLabel(variableResult.metric) }}）</div>
+        <div class="m-detail-grid">
+          <div class="m-detail-grid__item">总用量<strong>{{ variableResult.totalAmountKg }} kg</strong></div>
+          <div class="m-detail-grid__item">加权平均<strong>{{ variableResult.avgRateKgMu }} kg/亩</strong></div>
+          <div class="m-detail-grid__item">速率区间<strong>{{ variableResult.minRateKgMu }} ~ {{ variableResult.maxRateKgMu }}</strong></div>
+          <div class="m-detail-grid__item">作业带数<strong>{{ variableResult.lanes.length }}</strong></div>
+        </div>
+        <div v-for="warning in variableResult.warnings" :key="warning" class="m-detail-block" style="color: #b45309">{{ warning }}</div>
+        <div class="m-card__title" style="margin: 10px 0 4px">逐带速率</div>
+        <div v-for="lane in variableResult.lanes" :key="lane.index" class="m-item">
+          <div class="m-item__head">
+            <span class="m-item__title">第 {{ lane.index + 1 }} 带</span>
+            <span class="m-tag m-tag--green">{{ lane.rateKgMu }} kg/亩</span>
+          </div>
+          <div class="m-item__meta">用量 {{ lane.amountKg }} kg · 面积 {{ lane.areaMu }} 亩 · 长势 {{ lane.avgGridValue ?? '—' }}</div>
+        </div>
+        <div class="m-muted" style="margin-top: 6px">方案号 {{ variableResult.planId }}</div>
       </div>
 
       <div v-if="coverageResult" class="m-card">
@@ -140,20 +199,50 @@
         <div class="m-muted" style="margin-top: 6px">方案号 {{ coverageResult.planId }}</div>
       </div>
     </template>
+
+    <template v-else>
+      <div class="m-card">
+        <div class="m-card__title">
+          变量作业方案留痕（{{ variableRecords.length }}）
+          <button class="m-link" :disabled="variableLoading" @click="loadVariableRecords">{{ variableLoading ? '加载中…' : '刷新' }}</button>
+        </div>
+        <div v-if="variableLoading && !variableRecords.length" class="m-loading">加载中…</div>
+        <div v-else-if="!variableRecords.length" class="m-empty">暂无变量作业方案</div>
+        <div v-for="record in variableRecords" :key="record.id" class="m-item">
+          <div class="m-item__head">
+            <span class="m-tag m-tag--green">{{ VARIABLE_OPERATION_LABELS[record.operationType] }}</span>
+            <span class="m-item__title">{{ record.plotCode }}</span>
+          </div>
+          <div class="m-item__meta">
+            指标 {{ variableMetricLabel(record.metric) }} · 总用量 {{ record.plan.totalAmountKg }} kg · 均价 {{ record.plan.avgRateKgMu }} kg/亩 · 速率区间 {{ record.plan.minRateKgMu }}~{{ record.plan.maxRateKgMu }}
+          </div>
+          <div class="m-item__meta">方案号 {{ record.plan.planId }} · {{ shortTime(record.createdAt) }}</div>
+        </div>
+      </div>
+    </template>
   </div>
 </template>
 
 <script setup lang="ts">
 import { onMounted, reactive, ref } from 'vue'
-import { api, showToast } from '../api'
+import { api, shortTime, showToast } from '../api'
 import { hasPerm } from '../auth'
 import { parsePlotBoundary } from '../boundary'
-import type { CoveragePlan, NavPlan, NavStop, PlotItem } from '../types'
+import type { CoveragePlan, NavPlan, NavStop, PlotItem, VariableRatePlan, VariableRatePlanRecord } from '../types'
 
 const TABS = [
   { value: 'path', label: '路径规划' },
-  { value: 'coverage', label: '覆盖规划' }
+  { value: 'coverage', label: '覆盖规划' },
+  { value: 'variable', label: '变量方案' }
 ]
+
+const VARIABLE_OPERATION_LABELS = { SEEDING: '播种', FERTILIZATION: '施肥' } as const
+const VARIABLE_METRIC_LABELS = {
+  canopyCoverage: '覆盖度',
+  plantHeight: '株高',
+  leafColor: '叶色',
+  uniformity: '均匀度'
+} as const
 
 const canWrite = hasPerm('operation:write')
 const activeTab = ref('path')
@@ -175,6 +264,32 @@ const headingDeg = ref<number | undefined>(undefined)
 const coverageSpeed = ref(6)
 const coverageLoading = ref(false)
 const coverageResult = ref<CoveragePlan | null>(null)
+const variableRate = ref(false)
+const variableOperation = ref<'SEEDING' | 'FERTILIZATION'>('SEEDING')
+const variableMetric = ref<keyof typeof VARIABLE_METRIC_LABELS>('canopyCoverage')
+const baseRateKgMu = ref(15)
+const minRateKgMu = ref(10)
+const maxRateKgMu = ref(25)
+const invertRate = ref(true)
+const variableResult = ref<VariableRatePlan | null>(null)
+const variableRecords = ref<VariableRatePlanRecord[]>([])
+const variableLoading = ref(false)
+
+function switchTab(tab: string): void {
+  activeTab.value = tab
+  if (tab === 'variable') void loadVariableRecords()
+}
+
+async function loadVariableRecords(): Promise<void> {
+  variableLoading.value = true
+  try {
+    variableRecords.value = await api.variableRatePlans()
+  } catch (error) {
+    showToast(error instanceof Error ? error.message : '变量方案加载失败', 'err')
+  } finally {
+    variableLoading.value = false
+  }
+}
 
 function addStop(): void {
   if (stops.value.length >= 20) return
@@ -248,23 +363,56 @@ async function runCoveragePlan(): Promise<void> {
   const last = coordinates[coordinates.length - 1]
   if (first && last && (first[0] !== last[0] || first[1] !== last[1])) coordinates.push([...first])
 
+  const payload = {
+    plotCode: plot.parcelCode,
+    boundary: { type: 'Polygon' as const, coordinates: [coordinates], srid: 4326 },
+    implementWidthM: implementWidthM.value,
+    overlapM: overlapM.value,
+    ...(typeof headingDeg.value === 'number' && Number.isFinite(headingDeg.value) ? { headingDeg: headingDeg.value } : {}),
+    speedKmh: coverageSpeed.value,
+    ...(plot.areaMu ? { areaMu: plot.areaMu } : {})
+  }
+  if (variableRate.value && minRateKgMu.value > maxRateKgMu.value) {
+    showToast('最低速率不能高于最高速率', 'err')
+    return
+  }
+
   coverageLoading.value = true
   try {
-    coverageResult.value = await api.coveragePlan({
-      plotCode: plot.parcelCode,
-      boundary: { type: 'Polygon', coordinates: [coordinates], srid: 4326 },
-      implementWidthM: implementWidthM.value,
-      overlapM: overlapM.value,
-      ...(typeof headingDeg.value === 'number' && Number.isFinite(headingDeg.value) ? { headingDeg: headingDeg.value } : {}),
-      speedKmh: coverageSpeed.value,
-      ...(plot.areaMu ? { areaMu: plot.areaMu } : {})
-    })
+    if (variableRate.value) {
+      const grid = await api.growthGrid({ plotCode: plot.parcelCode, metric: variableMetric.value, cellSizeM: 10 })
+      const plan = await api.variableRatePlan({
+        ...payload,
+        operationType: variableOperation.value,
+        metric: variableMetric.value,
+        baseRateKgMu: baseRateKgMu.value,
+        minRateKgMu: minRateKgMu.value,
+        maxRateKgMu: maxRateKgMu.value,
+        invert: invertRate.value,
+        rateGrid: {
+          cellSizeM: grid.cellSizeM,
+          minValue: grid.minValue,
+          maxValue: grid.maxValue,
+          cells: grid.cells.map((cell) => ({ center: cell.center, value: cell.value }))
+        }
+      })
+      variableResult.value = plan
+      coverageResult.value = plan.coverage
+    } else {
+      variableResult.value = null
+      coverageResult.value = await api.coveragePlan(payload)
+    }
   } catch (error) {
     coverageResult.value = null
-    showToast(error instanceof Error ? error.message : '覆盖规划失败', 'err')
+    variableResult.value = null
+    showToast(error instanceof Error ? error.message : variableRate.value ? '变量作业规划失败' : '覆盖规划失败', 'err')
   } finally {
     coverageLoading.value = false
   }
+}
+
+function variableMetricLabel(metric: string): string {
+  return (VARIABLE_METRIC_LABELS as Record<string, string>)[metric] ?? metric
 }
 
 function meterLabel(value: number): string {

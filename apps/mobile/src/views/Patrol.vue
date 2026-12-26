@@ -8,12 +8,19 @@
           <option v-for="plot in plots" :key="plot.parcelCode" :value="plot.parcelCode">{{ plot.parcelName }}（{{ plot.parcelCode }}）</option>
         </select>
       </div>
-      <div class="m-field" style="margin-bottom: 0">
+      <div class="m-field">
         <label class="m-field__label">事件类型</label>
         <select v-model="filterEvent" class="m-select" @change="load">
           <option value="">全部事件</option>
           <option v-for="(label, code) in TRACE_EVENT_LABELS" :key="code" :value="code">{{ label }}</option>
         </select>
+      </div>
+      <div class="m-field" style="margin-bottom: 0">
+        <label class="m-field__label">关键词</label>
+        <div style="display: flex; gap: 8px">
+          <input v-model.trim="filterKeyword" class="m-input" placeholder="编号/详情/操作人" @keyup.enter="load" />
+          <button class="m-btn m-btn--small" :disabled="loading" @click="load">查询</button>
+        </div>
       </div>
     </div>
 
@@ -85,6 +92,7 @@ const pages = ref(1)
 const loading = ref(false)
 const filterPlot = ref('')
 const filterEvent = ref('')
+const filterKeyword = ref('')
 const plotByCode = computed(() => new Map(plots.value.map((plot) => [plot.parcelCode, plot])))
 
 const canWrite = hasPerm('trace:write')
@@ -99,7 +107,7 @@ function plotLabel(code: string): string {
 async function load(): Promise<void> {
   loading.value = true
   try {
-    const result = await api.traceRecords({ plotCode: filterPlot.value, event: filterEvent.value, page: 1 })
+    const result = await api.traceRecords({ plotCode: filterPlot.value, event: filterEvent.value, keyword: filterKeyword.value, page: 1 })
     records.value = result.items
     total.value = result.total
     page.value = result.page
@@ -114,7 +122,7 @@ async function load(): Promise<void> {
 async function loadMore(): Promise<void> {
   loading.value = true
   try {
-    const result = await api.traceRecords({ plotCode: filterPlot.value, event: filterEvent.value, page: page.value + 1 })
+    const result = await api.traceRecords({ plotCode: filterPlot.value, event: filterEvent.value, keyword: filterKeyword.value, page: page.value + 1 })
     records.value = [...records.value, ...result.items]
     page.value = result.page
     pages.value = result.pages

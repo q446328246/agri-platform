@@ -156,6 +156,28 @@ export interface TaskConflict {
   reasons: string[]
 }
 
+export interface TaskCreateResult extends FarmTask {
+  conflicts?: TaskConflict[]
+  weatherConflicts?: TaskWeatherConflict[]
+}
+
+export interface TaskQueueItem extends FarmTask {
+  position: number
+}
+
+export interface TaskQueueResult {
+  deviceId: string
+  items: TaskQueueItem[]
+}
+
+export interface TaskHistoryItem {
+  id: string
+  action: string
+  summary: string
+  actor: string
+  createdAt: string
+}
+
 export interface TraceRecord {
   id: string
   traceCode: string
@@ -716,6 +738,58 @@ export interface CoveragePlan {
   coverageRatio: number
   path: { type: 'LineString'; coordinates: number[][]; srid: number }
   warnings: string[]
+}
+
+export interface GrowthGrid {
+  plotCode: string
+  metric: string
+  cellSizeM: number
+  rows: number
+  cols: number
+  cells: Array<{ center: number[]; corners?: number[][]; value: number }>
+  minValue: number | null
+  maxValue: number | null
+  warnings: string[]
+}
+
+export interface VariableRateLane {
+  index: number
+  pass: number
+  lengthM: number
+  rateKgMu: number
+  areaMu: number
+  amountKg: number
+  avgGridValue: number | null
+}
+
+export interface VariableRatePlan {
+  planId: string
+  plotCode: string
+  operationType: 'SEEDING' | 'FERTILIZATION'
+  metric: string
+  invert: boolean
+  baseRateKgMu: number
+  minRateKgMu: number
+  maxRateKgMu: number
+  coverage: CoveragePlan
+  lanes: VariableRateLane[]
+  totalAmountKg: number
+  avgRateKgMu: number
+  workDistanceM: number
+  transferDistanceM: number
+  totalDistanceM: number
+  durationMin: number
+  warnings: string[]
+}
+
+export interface VariableRatePlanRecord {
+  id: string
+  tenantId: string
+  plotCode: string
+  operationType: 'SEEDING' | 'FERTILIZATION'
+  metric: string
+  plan: VariableRatePlan
+  createdAt: string
 }
 
 export interface InfraLine {

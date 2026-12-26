@@ -16,7 +16,13 @@
       </div>
 
       <div class="m-card">
-        <div class="m-card__title">档案信息</div>
+        <div class="m-card__title">
+          档案信息
+          <span v-if="canWrite" style="display: flex; gap: 6px">
+            <button class="m-btn m-btn--ghost m-btn--small" @click="openTransfer">权属流转</button>
+            <button class="m-btn m-btn--small" @click="openEdit">编辑档案</button>
+          </span>
+        </div>
         <div class="m-detail-grid">
           <div class="m-detail-grid__item">地块编码<strong>{{ detail.parcelCode }}</strong></div>
           <div class="m-detail-grid__item">面积<strong>{{ detail.areaMu }} 亩</strong></div>
@@ -64,17 +70,101 @@
         </div>
       </div>
     </template>
+
+    <div v-if="editVisible" class="m-sheet-mask" @click.self="editVisible = false">
+      <div class="m-sheet">
+        <div class="m-sheet__title">
+          编辑地块档案
+          <button class="m-sheet__close" @click="editVisible = false">✕</button>
+        </div>
+        <div class="m-field">
+          <label class="m-field__label">地块名称</label>
+          <input v-model.trim="form.parcelName" class="m-input" maxlength="50" />
+        </div>
+        <div style="display: flex; gap: 8px">
+          <div class="m-field" style="flex: 1">
+            <label class="m-field__label">地块类型</label>
+            <select v-model="form.plotType" class="m-select">
+              <option v-for="(label, code) in PLOT_TYPE_LABELS" :key="code" :value="code">{{ label }}</option>
+            </select>
+          </div>
+          <div class="m-field" style="flex: 1">
+            <label class="m-field__label">状态</label>
+            <select v-model="form.plotStatus" class="m-select">
+              <option v-for="(label, code) in PLOT_STATUS_LABELS" :key="code" :value="code">{{ label }}</option>
+            </select>
+          </div>
+        </div>
+        <div class="m-field">
+          <label class="m-field__label">面积（亩）</label>
+          <input v-model.trim="form.areaMu" class="m-input" type="number" min="0.01" step="0.01" />
+        </div>
+        <div class="m-field">
+          <label class="m-field__label">当前作物</label>
+          <input v-model.trim="form.currentCrop" class="m-input" maxlength="30" />
+        </div>
+        <div class="m-field">
+          <label class="m-field__label">土壤类型</label>
+          <input v-model.trim="form.soilType" class="m-input" maxlength="30" />
+        </div>
+        <div style="display: flex; gap: 8px">
+          <div class="m-field" style="flex: 1">
+            <label class="m-field__label">负责人</label>
+            <input v-model.trim="form.ownerName" class="m-input" maxlength="30" />
+          </div>
+          <div class="m-field" style="flex: 1">
+            <label class="m-field__label">联系电话</label>
+            <input v-model.trim="form.ownerPhone" class="m-input" maxlength="20" />
+          </div>
+        </div>
+        <div class="m-field">
+          <label class="m-field__label">备注</label>
+          <textarea v-model.trim="form.remark" class="m-textarea" maxlength="200"></textarea>
+        </div>
+        <div class="m-actions">
+          <button class="m-btn m-btn--ghost" @click="editVisible = false">取消</button>
+          <button class="m-btn" :disabled="busy || !form.parcelName || !(Number(form.areaMu) > 0)" @click="submitEdit">{{ busy ? '保存中…' : '保存' }}</button>
+        </div>
+      </div>
+    </div>
+
+    <div v-if="transferVisible" class="m-sheet-mask" @click.self="transferVisible = false">
+      <div class="m-sheet">
+        <div class="m-sheet__title">
+          权属流转
+          <button class="m-sheet__close" @click="transferVisible = false">✕</button>
+        </div>
+        <p class="m-muted">当前负责人：{{ detail?.ownerName || '未登记' }}{{ detail?.ownerPhone ? `（${detail.ownerPhone}）` : '' }}</p>
+        <div class="m-field">
+          <label class="m-field__label">新负责人（必填）</label>
+          <input v-model.trim="transferForm.ownerName" class="m-input" maxlength="30" />
+        </div>
+        <div class="m-field">
+          <label class="m-field__label">新联系电话</label>
+          <input v-model.trim="transferForm.ownerPhone" class="m-input" maxlength="20" />
+        </div>
+        <div class="m-field">
+          <label class="m-field__label">流转事由</label>
+          <textarea v-model.trim="transferForm.reason" class="m-textarea" maxlength="200" placeholder="写入变更留痕，便于回查"></textarea>
+        </div>
+        <div class="m-actions">
+          <button class="m-btn m-btn--ghost" @click="transferVisible = false">取消</button>
+          <button class="m-btn" :disabled="busy || !transferForm.ownerName" @click="submitTransfer">{{ busy ? '提交中…' : '确认流转' }}</button>
+        </div>
+      </div>
+    </div>
   </div>
 </template>
 
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, reactive, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import L from 'leaflet'
 import 'leaflet/dist/leaflet.css'
 import { api, shortTime, showToast } from '../api'
+import { hasPerm } from '../auth'
 import { parsePlotBoundary } from '../boundary'
-import { plotStatusLabel, plotTypeLabel, TASK_STATUS_LABELS, TASK_TYPE_LABELS } from '../labels'
+import { PLOT_STATUS_LABELS, PLOT_TYPE_LABELS, plotStatusLabel, plotTypeLabel, TASK_STATUS_LABELS, TASK_TYPE_LABELS } from '../labels'
 import type { FarmTask, PlotChangeLog, PlotDetail } from '../types'
 
 const TILE_KEY = (import.meta.env.VITE_TIANDITU_KEY as string | undefined) || ''
@@ -90,6 +180,87 @@ const historyLoading = ref(false)
 const taskLoading = ref(false)
 const mapEl = ref<HTMLElement | null>(null)
 let map: L.Map | null = null
+const canWrite = hasPerm('plot:write')
+const editVisible = ref(false)
+const busy = ref(false)
+const form = reactive({
+  parcelName: '',
+  plotType: '',
+  plotStatus: '',
+  areaMu: '',
+  currentCrop: '',
+  soilType: '',
+  ownerName: '',
+  ownerPhone: '',
+  remark: ''
+})
+
+const transferVisible = ref(false)
+const transferForm = reactive({ ownerName: '', ownerPhone: '', reason: '' })
+
+function openTransfer(): void {
+  if (!detail.value) return
+  transferForm.ownerName = detail.value.ownerName || ''
+  transferForm.ownerPhone = detail.value.ownerPhone || ''
+  transferForm.reason = ''
+  transferVisible.value = true
+}
+
+async function submitTransfer(): Promise<void> {
+  busy.value = true
+  try {
+    await api.plotTransfer(code.value, {
+      ownerName: transferForm.ownerName,
+      ...(transferForm.ownerPhone ? { ownerPhone: transferForm.ownerPhone } : {}),
+      ...(transferForm.reason ? { reason: transferForm.reason } : {})
+    })
+    transferVisible.value = false
+    showToast('权属流转完成', 'ok')
+    await load()
+  } catch (error) {
+    showToast(error instanceof Error ? error.message : '流转失败', 'err')
+  } finally {
+    busy.value = false
+  }
+}
+
+function openEdit(): void {
+  if (!detail.value) return
+  form.parcelName = detail.value.parcelName || detail.value.name || ''
+  form.plotType = detail.value.plotType || detail.value.type || 'FIELD'
+  form.plotStatus = detail.value.plotStatus || detail.value.status || 'ACTIVE'
+  form.areaMu = String(detail.value.areaMu ?? '')
+  form.currentCrop = detail.value.currentCrop || ''
+  form.soilType = detail.value.soilType || ''
+  form.ownerName = detail.value.ownerName || ''
+  form.ownerPhone = detail.value.ownerPhone || ''
+  form.remark = detail.value.remark || ''
+  editVisible.value = true
+}
+
+async function submitEdit(): Promise<void> {
+  busy.value = true
+  try {
+    await api.plotUpdate(code.value, {
+      parcelName: form.parcelName,
+      plotType: form.plotType,
+      plotStatus: form.plotStatus,
+      areaMu: Number(form.areaMu),
+      soilType: form.soilType,
+      currentCrop: form.currentCrop,
+      ownerName: form.ownerName,
+      ownerPhone: form.ownerPhone,
+      remark: form.remark
+    })
+    editVisible.value = false
+    showToast('地块档案已更新', 'ok')
+    await load()
+  } catch (error) {
+    showToast(error instanceof Error ? error.message : '保存失败', 'err')
+  } finally {
+    busy.value = false
+  }
+}
 
 const boundary = computed(() => (detail.value ? parsePlotBoundary(detail.value) : null))
 const regionText = computed(() => [detail.value?.regionName, detail.value?.villageName].filter(Boolean).join(' / ') || '—')

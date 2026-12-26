@@ -20,6 +20,7 @@ import type {
   FinanceReport,
   FinanceSummary,
   GovernanceStatus,
+  GrowthGrid,
   GrowthStage,
   InfraLine,
   IrrigationPlan,
@@ -50,6 +51,9 @@ import type {
   RecordingArchive,
   SystemUser,
   TaskConflict,
+  TaskCreateResult,
+  TaskHistoryItem,
+  TaskQueueResult,
   TaskResult,
   TaskStatus,
   TaskWeatherConflict,
@@ -61,6 +65,8 @@ import type {
   TelemetryRule,
   TraceRecord,
   TractorJob,
+  VariableRatePlan,
+  VariableRatePlanRecord,
   TractorJobDetail,
   TractorSafetyEvent,
   VideoAiEvent,
@@ -145,6 +151,19 @@ export const api = {
     get<PageResult<PlotItem>>('/plots', { page: 1, size: 100, ...params }),
   plotById: (code: string): Promise<PlotDetail> => get<PlotDetail>(`/plots/${encodeURIComponent(code)}`),
   plotHistory: (code: string): Promise<PlotChangeLog[]> => get<PlotChangeLog[]>(`/plots/${encodeURIComponent(code)}/history`),
+  plotCreate: (data: { parcelName: string; areaMu: number; plotType?: string; plotStatus?: string; soilType?: string; currentCrop?: string; ownerName?: string; ownerPhone?: string; remark?: string }): Promise<PlotDetail> =>
+    post<PlotDetail>('/plots', {
+      ...data,
+      region: '511723',
+      farm: '000001',
+      area: '01',
+      parcel: String(Date.now() % 100000).padStart(5, '0'),
+      farmId: 'farm-kaijiang-01'
+    }),
+  plotUpdate: (code: string, data: { parcelName?: string; areaMu?: number; plotType?: string; plotStatus?: string; soilType?: string; currentCrop?: string; ownerName?: string; ownerPhone?: string; remark?: string }): Promise<PlotDetail> =>
+    put<PlotDetail>(`/plots/${encodeURIComponent(code)}`, data),
+  plotTransfer: (code: string, data: { ownerName: string; ownerPhone?: string; reason?: string }): Promise<PlotDetail> =>
+    post<PlotDetail>(`/plots/${encodeURIComponent(code)}/transfer`, data),
 
   // 设备与遥测
   devices: (params?: { keyword?: string; type?: string; status?: string; plotCode?: string }): Promise<PageResult<DeviceItem>> =>
@@ -230,6 +249,11 @@ export const api = {
   taskWeatherConflicts: (id: string): Promise<TaskWeatherConflict[]> => get<TaskWeatherConflict[]>(`/farm-tasks/${encodeURIComponent(id)}/weather-conflicts`),
   taskStatus: (id: string, status: TaskStatus, version: number, result?: TaskResult): Promise<FarmTask> =>
     post<FarmTask>(`/farm-tasks/${encodeURIComponent(id)}/status`, { status, version, ...(result ? { result } : {}) }),
+  createTask: (data: { plotCode: string; type: string; name: string; scheduledAt?: string; scheduledEndAt?: string; assigneeName?: string; deviceId?: string; priority?: string }): Promise<TaskCreateResult> =>
+    post<TaskCreateResult>('/farm-tasks', data),
+  taskQueue: (deviceId: string): Promise<TaskQueueResult> => get<TaskQueueResult>('/farm-tasks/queue', { deviceId }),
+  taskHistory: (id: string): Promise<TaskHistoryItem[]> => get<TaskHistoryItem[]>(`/farm-tasks/${encodeURIComponent(id)}/history`),
+  deleteTask: (id: string): Promise<unknown> => del<unknown>(`/farm-tasks/${encodeURIComponent(id)}`),
 
   // 拖拉机作业
   tractorJobs: (params?: { plotCode?: string; deviceId?: string; status?: string; page?: number; size?: number }): Promise<PageResult<TractorJob>> =>
@@ -272,6 +296,11 @@ export const api = {
     post<NavPlan>('/operations/path-plan', data),
   coveragePlan: (data: { plotCode: string; boundary: { type: 'Polygon'; coordinates: number[][][]; srid: number }; implementWidthM: number; overlapM?: number; headingDeg?: number; speedKmh?: number; areaMu?: number }): Promise<CoveragePlan> =>
     post<CoveragePlan>('/operations/coverage-plan', data),
+  growthGrid: (params: { plotCode: string; metric: string; cellSizeM?: number }): Promise<GrowthGrid> =>
+    get<GrowthGrid>('/telemetry/growth-grid', params),
+  variableRatePlan: (data: { plotCode: string; boundary: { type: 'Polygon'; coordinates: number[][][]; srid: number }; implementWidthM: number; overlapM?: number; headingDeg?: number; speedKmh?: number; areaMu?: number; operationType: 'SEEDING' | 'FERTILIZATION'; metric: string; baseRateKgMu: number; minRateKgMu: number; maxRateKgMu: number; invert: boolean; rateGrid: { cellSizeM: number; minValue?: number | null; maxValue?: number | null; cells: Array<{ center: number[]; value: number }> } }): Promise<VariableRatePlan> =>
+    post<VariableRatePlan>('/operations/variable-rate-plan', data),
+  variableRatePlans: (): Promise<VariableRatePlanRecord[]> => get<VariableRatePlanRecord[]>('/operations/variable-rate-plans'),
   infraLines: (params?: { lineType?: string; plotCode?: string; enabled?: boolean }): Promise<InfraLine[]> => get<InfraLine[]>('/plots/infra-lines', params),
 
   // 片区
